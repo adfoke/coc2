@@ -91,4 +91,9 @@ const (
 	// result rather than silently dropped, so the operator sees why nothing
 	// ran.
 	MaxConcurrentTasks = 16
+
+	// MaxTransferChunkSize caps a single file transfer chunk so a caller cannot
+	// trigger huge per-transfer buffer allocations or exceed the 16 MiB
+	// WebSocket frame limit (even after JSON base64 overhead on legacy agents).
+	MaxTransferChunkSize = 4 << 20
 )

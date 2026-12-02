@@ -185,7 +185,7 @@ Go 缓存默认落在仓库本地 `.gocache_local/`、`.gomodcache_local/`，可
 ./bin/coc2 schema                          # 机器可读命令全表
 ```
 
-完整命令面（`schema` 里逐条有 flag 类型与默认值）：`health` · `agents list|get|metrics|history` · `groups list|get|create|add|remove` · `run` · `tasks list|get|cancel` · `metrics overview` · `transfers list|get` · `plugins list` · `push` · `pull` · `schema` · `help`。
+完整命令面（`schema` 里逐条有 flag 类型与默认值）：`health` · `version` · `agents list|get|metrics|history` · `groups list|get|create|add|remove|delete` · `run` · `tasks list|get|cancel` · `metrics overview` · `transfers list|get|cancel` · `plugins list` · `audit list` · `push` · `pull` · `schema` · `help`。
 
 **输出契约**——为程序化调用设计：
 
@@ -213,8 +213,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/api/v1/tasks   # op
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/healthz` | 存活探针（两面各一份，响应带 `plane`） |
-| GET | `/api/v1/agents` · `/api/v1/agents/:id/metrics` · `…/metrics/history` | Agent 与指标 |
-| GET/POST | `/api/v1/groups` · `/api/v1/groups/:id` | 分组（POST 全量替换语义） |
+| GET | `/api/v1/agents` · `/api/v1/agents/:id` · `/api/v1/agents/:id/metrics` · `…/metrics/history` | Agent 与指标 |
+| GET/POST/DELETE | `/api/v1/groups` · `/api/v1/groups/:id` | 分组（POST 全量替换语义，DELETE 删除） |
 | GET/POST | `/api/v1/tasks` · `/api/v1/tasks/batch` · `/:id` · `/:id/cancel` | 任务 |
 | POST | `/api/v1/files/upload` · `/api/v1/files/download` | 传输（`--local` 是 Server 侧路径） |
 | GET | `/api/v1/transfers` · `/:id` · `/api/v1/plugins` · `/api/v1/events/:id` · `/api/v1/metrics/overview` | 只读（`events/:id` 是插件信封里 `ref` 指向的事件正文，5 分钟后 404） |

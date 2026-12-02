@@ -210,3 +210,61 @@ func TestLoadServerConfigExposesAllowDevToken(t *testing.T) {
 		t.Fatalf("AllowDevToken must default to false")
 	}
 }
+
+func TestValidateServerConfigRefusesDefaultAPITokenOnTCP(t *testing.T) {
+	tcpWithDefaultAPI := server.Config{
+		ListenAddr:      ":0",
+		OperatorUDSPath: "./x.sock",
+		OperatorListen:  ":8081",
+		AuthToken:       "real-agent-secret",
+		APIToken:        server.DefaultAPIToken,
+	}
+	if err := validateServerConfig(tcpWithDefaultAPI, false); err == nil {
+		t.Fatalf("TCP operator plane with default api_token must be refused")
+	}
+	if err := validateServerConfig(tcpWithDefaultAPI, true); err != nil {
+		t.Fatalf("allowDevToken opt-in must permit override, got %v", err)
+	}
+
+	// UDS-only mode does not expose TCP, so default api_token in yaml is benign.
+	udsOnly := server.Config{
+		ListenAddr:      ":0",
+		OperatorUDSPath: "./x.sock",
+		AuthToken:       "real-agent-secret",
+		APIToken:        server.DefaultAPIToken,
+	}
+	if err := validateServerConfig(udsOnly, false); err != nil {
+		t.Fatalf("UDS-only server with real agent token must be allowed, got %v", err)
+	}
+}
+
+func TestLoadServerConfigEnvTokensAndAuditFlag(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("listen: \":9090\"\ntoken: yaml-tok\napi_token: yaml-api\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("COC2_TOKEN", "env-tok")
+	t.Setenv("COC2_API_TOKEN", "env-api")
+
+	cfg, err := loadServerConfig([]string{"-config", path, "-audit-retention-days", "30"})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.AuthToken != "env-tok" || cfg.APIToken != "env-api" {
+		t.Fatalf("env tokens did not override yaml: auth=%q api=%q", cfg.AuthToken, cfg.APIToken)
+	}
+	if cfg.AuditRetentionDays != 30 {
+		t.Fatalf("audit retention flag = %d, want 30", cfg.AuditRetentionDays)
+	}
+
+	// Explicit CLI flag still wins over env.
+	cfg, err = loadServerConfig([]string{"-config", path, "-token", "flag-tok"})
+	if err != nil {
+		t.Fatalf("load config with flag: %v", err)
+	}
+	if cfg.AuthToken != "flag-tok" {
+		t.Fatalf("flag token = %q, want flag-tok", cfg.AuthToken)
+	}
+}

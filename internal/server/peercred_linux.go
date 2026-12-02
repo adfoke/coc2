@@ -7,25 +7,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type peerIDKey struct{}
-
-// peerID identifies the process on the other end of a Unix socket
-// connection. The credentials come from the kernel (SO_PEERCRED), so they
-// cannot be forged by the client — this is the entire "who did it" answer on
-// the tokenless UDS plane.
-type peerID struct {
-	pid int
-	uid int
-	gid int
-}
-
-func peerFromContext(ctx context.Context) *peerID {
-	if p, ok := ctx.Value(peerIDKey{}).(*peerID); ok {
-		return p
-	}
-	return nil
-}
-
 // withPeerCred attaches kernel-verified peer credentials to the request
 // context. Returns ctx unchanged for TCP connections or when the lookup
 // fails (a failed lookup must never break the request path).

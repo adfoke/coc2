@@ -18,9 +18,9 @@
 
 | 角色 | 主机 | 位置 | 说明 |
 |---|---|---|---|
-| Server | `216.234.143.109`（DMIT） | 美国 LA | Agent 面 `:8080`、Operator TCP `:8081`、TLS 实例 `:8443/:8444` |
+| Server | `198.51.100.10`（DMIT） | 美国 LA | Agent 面 `:8080`、Operator TCP `:8081`、TLS 实例 `:8443/:8444` |
 | Agent `la-node` | 同上 | 美国 LA | 与 Server 同机回连 |
-| Agent `jp-node` | `198.13.57.247`（Vultr） | 日本东京 | 跨洋回连 |
+| Agent `jp-node` | `203.0.113.20`（Vultr） | 日本东京 | 跨洋回连 |
 | Agent `mac-node` | 本机 Mac | 中国·家宽 NAT 后 | 跨洋回连 |
 | 操控端 | 本机 `coc2` CLI | 中国 | 公网 `http://…:8081` + Bearer |
 
@@ -173,7 +173,7 @@ agent_connected {"agent_id":"la-node","token":"d6080cb6…（64 位十六进制�
 | 取消 `sleep 300` | `cancel_requested` → `canceled`；东京机 2 个进程 → **0 残留** |
 | 并发上限 | 20 个 `sleep 45` 抢发 → **恰好 16 个 dispatched、4 个 `failed: agent is already running the maximum number of tasks`**，与文档一致 |
 | Agent 离线期下发 + 重连自动补发 | 断线期下发 → 排队；agent 重连后自动补发并成功（`delivered-after-reconnect`） |
-| 家宽 NAT 后的 agent（Mac） | 正常回连并执行，`hostname` 返回 `Johns-MacBook-Air.local` |
+| 家宽 NAT 后的 agent（Mac） | 正常回连并执行，`hostname` 返回 `dev-mac.local` |
 
 ### 文件传输（跨洋，SHA256 双向核验）
 
@@ -257,8 +257,8 @@ metrics_report: 53    agent_connected: 10    task_result: 7    transfer_done: 2
 
 ### 审计（oplog）
 
-- operator 面：`plane=tcp, actor=token, source=223.88.222.37:5993`（本机公网出口）+ 路径 + 命令原文摘要 + `status`；
-- agent 面：`plane=agent, actor=jp-node, source=198.13.57.247:41790` + `task_result status=… applied=true/false`；
+- operator 面：`plane=tcp, actor=token, source=192.0.2.37:5993`（本机公网出口）+ 路径 + 命令原文摘要 + `status`；
+- agent 面：`plane=agent, actor=jp-node, source=203.0.113.20:41790` + `task_result status=… applied=true/false`；
 - 失败鉴权：`actor=unauthorized, status=401`；
 - **两种 `canceled` 的区分只存在于审计里**（见 §2 影响 3）：operator 取消留下
   `POST /api/v1/tasks/<id>/cancel`，而 agent 被 SIGTERM 后上报的是
@@ -369,7 +369,7 @@ metrics_report: 53    agent_connected: 10    task_result: 7    transfer_done: 2
 
 ```json
 {"agent_id":"jp-node","hostname":"vultr","os":"linux","arch":"amd64",
- "ip_addrs":["198.13.57.247"],"fingerprint":"e0f2eb58…","version":"v0.4.0",
+ "ip_addrs":["203.0.113.20"],"fingerprint":"e0f2eb58…","version":"v0.4.0",
  "connected_at":"2026-09-25T07:41:48.844Z"}
 ```
 

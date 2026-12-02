@@ -15,9 +15,14 @@ func (c *Client) collectMetrics() (protocol.MetricsReport, error) {
 	var total uint64
 	var free uint64
 	var stat syscall.Statfs_t
-	if err := syscall.Statfs("/", &stat); err == nil {
-		total = stat.Blocks * uint64(stat.Bsize)
-		free = stat.Bavail * uint64(stat.Bsize)
+	if err := syscall.Statfs("/", &stat); err == nil && stat.Bsize > 0 {
+		bsize := uint64(stat.Bsize)
+		if stat.Blocks > 0 {
+			total = uint64(stat.Blocks) * bsize
+		}
+		if stat.Bavail > 0 {
+			free = uint64(stat.Bavail) * bsize
+		}
 	}
 
 	return protocol.MetricsReport{

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,7 +34,44 @@ const (
 	// budget through a path that skipped the kill. Without it, the wait is
 	// unbounded.
 	pluginWaitDelay = 2 * time.Second
+
+	// maxExecPluginOutputBytes bounds combined stdout/stderr captured from an
+	// executable plugin so a noisy or runaway script cannot exhaust server RAM.
+	maxExecPluginOutputBytes = 64 << 10
 )
+
+type limitedOutputBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if remaining := b.limit - b.buf.Len(); remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+			b.truncated = true
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedOutputBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := append([]byte(nil), b.buf.Bytes()...)
+	if b.truncated {
+		out = append(out, []byte("\n[output truncated]")...)
+	}
+	return out
+}
 
 type execPlugin struct {
 	name   string
@@ -99,8 +137,13 @@ func (p *execPlugin) Run(ctx context.Context, hook string, body []byte, _ any) e
 	// would do it silently.
 	cmd.WaitDelay = pluginWaitDelay
 
+	outBuf := &limitedOutputBuffer{limit: maxExecPluginOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+
 	started := time.Now()
-	out, err := cmd.CombinedOutput()
+	err := cmd.Run()
+	out := outBuf.Bytes()
 	// The hook's process tree does not outlive the hook. Kill whatever is left
 	// in the group: after a timeout that is usually a no-op, but on the normal
 	// path it reaps a plugin that backgrounded something and returned, which is

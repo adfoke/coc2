@@ -35,8 +35,15 @@ const (
 	maxTaskOutputBytes = common.MaxTaskOutputBytes
 	maxConcurrentTasks = common.MaxConcurrentTasks
 
-	maxCachedResults = 256
-	cachedResultTTL  = 10 * time.Minute
+	maxCachedResults     = 256
+	maxCachedResultBytes = 16 << 20
+	cachedResultTTL      = 10 * time.Minute
+
+	// taskWaitDelay bounds how long cmd.Wait waits for stdout/stderr pipes to
+	// reach EOF after the task process exits or its process group is killed.
+	// Without it, a child that escapes the group via setsid and inherits the
+	// pipes hangs cmd.Wait forever and leaks a concurrency slot.
+	taskWaitDelay = 2 * time.Second
 
 	// maxInboundFrameBytes bounds a single frame from the server. The server
 	// already caps what it sends; this is the agent's own defence so a
@@ -70,20 +77,33 @@ type Client struct {
 	startedAt time.Time
 	dialer    *websocket.Dialer
 	writeMu   sync.Mutex
+	connMu    sync.RWMutex
+	// activeConn is the live authenticated WebSocket session (nil while
+	// disconnected). Task goroutines deliver their results through it rather
+	// than through a stale connection captured at dispatch time.
+	activeConn *websocket.Conn
 	// binaryOut flips once hello_ack arrives as a binary frame, proving the
 	// server completed the protobuf negotiation; every message after it is
 	// sent protobuf-encoded. Reads always accept both framings by opcode.
 	binaryOut atomic.Bool
-	taskMu    sync.Mutex
-	running   map[string]context.CancelFunc
+	// sessionEstablished flips to true on hello_ack so Run resets reconnect
+	// backoff after a healthy session instead of staying pinned at MaxBackoff.
+	sessionEstablished atomic.Bool
+	taskMu             sync.Mutex
+	running            map[string]context.CancelFunc
 	// taskWG tracks the task goroutines so shutdown can wait for them to
 	// finish killing their process groups instead of exiting on top of them.
-	taskWG     sync.WaitGroup
-	resultMu   sync.Mutex
-	results    map[string]cachedTaskResult
-	uploadMu   sync.Mutex
-	uploads    map[string]*uploadState
-	downloadMu sync.Mutex
+	taskWG   sync.WaitGroup
+	resultMu sync.Mutex
+	results  map[string]cachedTaskResult
+	// pendingResults holds completed task results that could not yet be sent
+	// (e.g. a task finished while the link was reconnecting) and are flushed
+	// right after hello_ack on the next session.
+	pendingMu      sync.Mutex
+	pendingResults map[string]protocol.TaskResult
+	uploadMu       sync.Mutex
+	uploads        map[string]*uploadState
+	downloadMu     sync.Mutex
 	// downloads holds the cancel func of every in-flight sendFile pump so a
 	// server-initiated file_transfer_cancel can stop an agent->server push.
 	downloads map[string]context.CancelFunc
@@ -154,10 +174,11 @@ func New(cfg Config, logger *zap.Logger) (*Client, error) {
 			HandshakeTimeout: 10 * time.Second,
 			TLSClientConfig:  tlsCfg,
 		},
-		running:   make(map[string]context.CancelFunc),
-		results:   make(map[string]cachedTaskResult),
-		uploads:   make(map[string]*uploadState),
-		downloads: make(map[string]context.CancelFunc),
+		running:        make(map[string]context.CancelFunc),
+		results:        make(map[string]cachedTaskResult),
+		pendingResults: make(map[string]protocol.TaskResult),
+		uploads:        make(map[string]*uploadState),
+		downloads:      make(map[string]context.CancelFunc),
 	}, nil
 }
 
@@ -169,6 +190,7 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
+		c.sessionEstablished.Store(false)
 		err := c.runOnce(ctx)
 		if ctx.Err() != nil {
 			// Shutting down: let the task goroutines finish killing their
@@ -178,6 +200,11 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		if err != nil {
 			c.logger.Warn("agent session ended", zap.Error(err))
+		}
+		if c.sessionEstablished.Load() {
+			// A healthy session completed hello_ack: reset backoff so a brief
+			// glitch after days of uptime reconnects promptly.
+			backoff = time.Second
 		}
 
 		sleep := backoff + time.Duration(rand.IntN(500))*time.Millisecond
@@ -201,20 +228,29 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	sessionCtx, sessionCancel := context.WithCancel(ctx)
+	defer func() {
+		sessionCancel()
+		c.clearActiveConn(conn)
+		c.cleanupSessionUploads()
+		_ = conn.Close()
+	}()
 
 	// Mirror the server's read limit: a single frame larger than this is a
-	// protocol violation, not something to buffer. (No read deadline here:
-	// the client does not answer the server's pings, and liveness is already
-	// covered by the heartbeat write failing on a dead link.)
+	// protocol violation, not something to buffer.
 	conn.SetReadLimit(maxInboundFrameBytes)
 
-	// ...which means the read loop below blocks indefinitely on a healthy
-	// connection and never observes ctx being cancelled. Without this watcher
-	// a SIGTERM (systemd stop, docker stop, `kill`) would leave the agent
-	// running, still heartbeating and still counted online by the server,
-	// while every task dispatched to it died as "canceled". Closing the
-	// socket makes ReadMessage return, unwinding runOnce so Run can exit.
+	// Bound read liveness so silent half-open TCP blackholes fail over in
+	// ~3x heartbeat instead of waiting on OS TCP retransmission timeout (~15m).
+	readTimeout := max(3*c.cfg.HeartbeatInterval, 90*time.Second)
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(agentWriteTimeout))
+	})
+
+	// Closing the socket when ctx is cancelled unblocks ReadMessage so SIGTERM
+	// unwinds runOnce cleanly instead of leaving a zombie session.
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -238,7 +274,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		IPAddrs:      c.host.IPAddrs,
 		Tags:         c.cfg.Tags,
 		Fingerprint:  c.host.Fingerprint,
-		Version:      "v0.4.0",
+		Version:      common.Version,
 		ConnectedAt:  time.Now().UTC(),
 		ProtoVersion: protocol.BinaryWireVersion,
 	}); err != nil {
@@ -246,7 +282,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	}
 
 	heartbeatDone := make(chan struct{})
-	go c.heartbeatLoop(ctx, conn, heartbeatDone)
+	go c.heartbeatLoop(sessionCtx, conn, heartbeatDone)
 	defer close(heartbeatDone)
 
 	for {
@@ -254,6 +290,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		in, err := protocol.DecodeFrame(opcode, raw)
 		if err != nil {
 			c.logger.Warn("bad frame", zap.Int("opcode", opcode), zap.Error(err))
@@ -270,6 +307,9 @@ func (c *Client) runOnce(ctx context.Context) error {
 			// what the agent advertised; mirror that decision from the
 			// frame we just received so a mismatch is self-healing.
 			c.binaryOut.Store(in.Opcode == protocol.FrameBinary)
+			c.sessionEstablished.Store(true)
+			c.setActiveConn(conn)
+			c.flushPendingResults(conn)
 			c.logger.Info("connected",
 				zap.String("agent_id", ack.AgentID),
 				zap.Int("pending", len(ack.PendingTasks)),
@@ -318,7 +358,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			c.handleTransferStart(ctx, conn, start)
+			c.handleTransferStart(sessionCtx, conn, start)
 		case protocol.TypeFileTransferChunk:
 			chunk, err := protocol.PayloadOf[protocol.FileTransferChunk](in)
 			if err != nil {
@@ -404,7 +444,11 @@ func (c *Client) tryReserveTask(task protocol.Task, cancel context.CancelFunc) t
 // reports whether the task was started; a false return means the caller must
 // answer the dispatch itself.
 func (c *Client) startTask(ctx context.Context, conn *websocket.Conn, task protocol.Task) bool {
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(task.TimeoutSecs)*time.Second)
+	timeoutSecs := task.TimeoutSecs
+	if timeoutSecs <= 0 {
+		timeoutSecs = 60
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
 
 	if admission := c.tryReserveTask(task, cancel); admission != taskReserved {
 		cancel()
@@ -429,11 +473,99 @@ func (c *Client) startTask(ctx context.Context, conn *websocket.Conn, task proto
 
 		result := c.runCommand(runCtx, task)
 		c.cacheResult(result)
-		if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
-			c.logger.Warn("send result", zap.String("task_id", task.ID), zap.Error(err))
-		}
+		c.deliverTaskResult(conn, result)
 	}()
 	return true
+}
+
+func (c *Client) setActiveConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	c.activeConn = conn
+	c.connMu.Unlock()
+}
+
+func (c *Client) clearActiveConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		c.activeConn = nil
+	}
+	c.connMu.Unlock()
+}
+
+func (c *Client) currentConn() *websocket.Conn {
+	c.connMu.RLock()
+	conn := c.activeConn
+	c.connMu.RUnlock()
+	return conn
+}
+
+// deliverTaskResult persists result in pendingResults before attempting to
+// send it on the active session (falling back to dispatchConn when startTask
+// is invoked directly in unit tests). If the link dropped mid-task, the
+// queued result will be flushed right after hello_ack on the next session.
+func (c *Client) deliverTaskResult(dispatchConn *websocket.Conn, result protocol.TaskResult) {
+	c.pendingMu.Lock()
+	if c.pendingResults == nil {
+		c.pendingResults = make(map[string]protocol.TaskResult)
+	}
+	if len(c.pendingResults) >= maxCachedResults {
+		var oldestID string
+		var oldestAt time.Time
+		for id, r := range c.pendingResults {
+			if oldestID == "" || r.CompletedAt.Before(oldestAt) {
+				oldestID = id
+				oldestAt = r.CompletedAt
+			}
+		}
+		if oldestID != "" {
+			delete(c.pendingResults, oldestID)
+		}
+	}
+	c.pendingResults[result.TaskID] = result
+	c.pendingMu.Unlock()
+
+	target := c.currentConn()
+	if target == nil {
+		target = dispatchConn
+	}
+	if target == nil {
+		return
+	}
+	if err := c.send(target, protocol.TypeTaskResult, result); err != nil {
+		if c.logger != nil {
+			c.logger.Warn("send result (queued for reconnect)", zap.String("task_id", result.TaskID), zap.Error(err))
+		}
+		return
+	}
+
+	c.pendingMu.Lock()
+	delete(c.pendingResults, result.TaskID)
+	c.pendingMu.Unlock()
+}
+
+func (c *Client) flushPendingResults(conn *websocket.Conn) {
+	c.pendingMu.Lock()
+	if len(c.pendingResults) == 0 {
+		c.pendingMu.Unlock()
+		return
+	}
+	batch := make([]protocol.TaskResult, 0, len(c.pendingResults))
+	for _, r := range c.pendingResults {
+		batch = append(batch, r)
+	}
+	c.pendingMu.Unlock()
+
+	for _, result := range batch {
+		if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
+			if c.logger != nil {
+				c.logger.Warn("flush pending result", zap.String("task_id", result.TaskID), zap.Error(err))
+			}
+			return
+		}
+		c.pendingMu.Lock()
+		delete(c.pendingResults, result.TaskID)
+		c.pendingMu.Unlock()
+	}
 }
 
 // waitRunningTasks blocks until every in-flight task goroutine has exited, or
@@ -469,6 +601,7 @@ func (c *Client) runCommand(ctx context.Context, task protocol.Task) protocol.Ta
 
 	cmd := exec.Command("/bin/sh", "-c", task.Command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = taskWaitDelay
 
 	stdoutBuffer := &cappedBuffer{limit: maxTaskOutputBytes}
 	stderrBuffer := &cappedBuffer{limit: maxTaskOutputBytes}
@@ -553,16 +686,26 @@ func (c *Client) taskRunning(taskID string) bool {
 func (c *Client) cacheResult(result protocol.TaskResult) {
 	c.resultMu.Lock()
 	defer c.resultMu.Unlock()
+	if c.results == nil {
+		c.results = make(map[string]cachedTaskResult)
+	}
 	now := time.Now()
 	c.pruneResultsLocked(now)
 	c.results[result.TaskID] = cachedTaskResult{
 		result:   result,
 		cachedAt: now,
 	}
-	for len(c.results) > maxCachedResults {
+	totalBytes := 0
+	for _, cached := range c.results {
+		totalBytes += resultByteSize(cached.result)
+	}
+	for len(c.results) > maxCachedResults || (len(c.results) > 1 && totalBytes > maxCachedResultBytes) {
 		oldestID := ""
 		var oldestAt time.Time
 		for taskID, cached := range c.results {
+			if taskID == result.TaskID && len(c.results) > 1 {
+				continue
+			}
 			if oldestID == "" || cached.cachedAt.Before(oldestAt) {
 				oldestID = taskID
 				oldestAt = cached.cachedAt
@@ -571,8 +714,13 @@ func (c *Client) cacheResult(result protocol.TaskResult) {
 		if oldestID == "" {
 			break
 		}
+		totalBytes -= resultByteSize(c.results[oldestID].result)
 		delete(c.results, oldestID)
 	}
+}
+
+func resultByteSize(r protocol.TaskResult) int {
+	return len(r.Stdout) + len(r.Stderr) + len(r.TaskID) + len(r.AgentID) + 128
 }
 
 func (c *Client) cachedResult(taskID string) (protocol.TaskResult, bool) {
@@ -671,11 +819,27 @@ func (c *Client) beginUpload(conn *websocket.Conn, start protocol.FileTransferSt
 	if chunkSize <= 0 {
 		chunkSize = 256 * 1024
 	}
+	if chunkSize > common.MaxTransferChunkSize {
+		chunkSize = common.MaxTransferChunkSize
+	}
 	tempPath := start.RemotePath + ".part"
+	sidecarPath := tempPath + ".sha256"
 
 	// Close any stale upload targeting the same destination so it cannot write
 	// to the shared partial file concurrently.
 	c.abortUploadsForPath(start.RemotePath)
+
+	// If a previous failed upload recorded a different expected checksum, its
+	// .part belongs to different content — drop it instead of resuming into
+	// guaranteed checksum failure.
+	if start.ChecksumSHA256 != "" {
+		if prev, err := os.ReadFile(sidecarPath); err == nil {
+			if strings.TrimSpace(string(prev)) != start.ChecksumSHA256 {
+				_ = os.Remove(tempPath)
+				_ = os.Remove(sidecarPath)
+			}
+		}
+	}
 
 	offset, err := common.ResumeOffset(tempPath, chunkSize)
 	if err != nil {
@@ -688,6 +852,12 @@ func (c *Client) beginUpload(conn *websocket.Conn, start protocol.FileTransferSt
 			CompletedAt: time.Now().UTC(),
 		})
 		return
+	}
+	if start.Size > 0 && offset > start.Size {
+		offset = 0
+	}
+	if start.ChecksumSHA256 != "" {
+		_ = os.WriteFile(sidecarPath, []byte(start.ChecksumSHA256), 0o600)
 	}
 	// A resumed upload is the one transfer fact the audit trail cannot show by
 	// itself: the transfer record looks the same whether the bytes came from
@@ -736,6 +906,20 @@ func (c *Client) beginUpload(conn *websocket.Conn, start protocol.FileTransferSt
 		Offset:     offset,
 	}); err != nil {
 		c.logger.Warn("send transfer resume", zap.String("transfer_id", start.TransferID), zap.Error(err))
+	}
+}
+
+// cleanupSessionUploads closes and clears every in-flight upload file handle
+// when the WebSocket session ends, keeping the .part files on disk for resume
+// without leaking file descriptors.
+func (c *Client) cleanupSessionUploads() {
+	c.uploadMu.Lock()
+	defer c.uploadMu.Unlock()
+	for id, state := range c.uploads {
+		if state.file != nil {
+			_ = state.file.Close()
+		}
+		delete(c.uploads, id)
 	}
 }
 
@@ -825,17 +1009,28 @@ func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start proto
 		})
 		return
 	}
+	if info.IsDir() {
+		c.sendTransferDone(conn, protocol.FileTransferDone{
+			TransferID:  start.TransferID,
+			AgentID:     c.agentID,
+			Direction:   start.Direction,
+			Status:      "failed",
+			Message:     "remote_path must be a file",
+			CompletedAt: time.Now().UTC(),
+		})
+		return
+	}
 
 	chunkSize := start.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = 256 * 1024
 	}
-
-	offset := max(start.Offset, 0)
-	if offset > info.Size() {
-		offset = info.Size()
+	if chunkSize > common.MaxTransferChunkSize {
+		chunkSize = common.MaxTransferChunkSize
 	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+
+	checksum, err := common.ReaderSHA256(file)
+	if err != nil {
 		c.sendTransferDone(conn, protocol.FileTransferDone{
 			TransferID:  start.TransferID,
 			AgentID:     c.agentID,
@@ -847,8 +1042,11 @@ func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start proto
 		return
 	}
 
-	checksum, err := common.FileSHA256(start.RemotePath)
-	if err != nil {
+	offset := max(start.Offset, 0)
+	if offset > info.Size() {
+		offset = info.Size()
+	}
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		c.sendTransferDone(conn, protocol.FileTransferDone{
 			TransferID:  start.TransferID,
 			AgentID:     c.agentID,
@@ -899,7 +1097,7 @@ func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start proto
 			return
 		default:
 		}
-		n, readErr := file.Read(buf)
+		n, readErr := io.ReadFull(file, buf)
 		if n > 0 {
 			if err := c.send(conn, protocol.TypeFileTransferChunk, protocol.FileTransferChunk{
 				TransferID: start.TransferID,
@@ -913,7 +1111,7 @@ func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start proto
 			seq++
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				break
 			}
 			c.sendTransferDone(conn, protocol.FileTransferDone{
@@ -1041,6 +1239,9 @@ func (c *Client) finalizeUpload(state *uploadState, done protocol.FileTransferDo
 
 	removeTemp := true
 	defer func() {
+		if state.tempPath != "" {
+			_ = os.Remove(state.tempPath + ".sha256")
+		}
 		if removeTemp && state.tempPath != "" {
 			_ = os.Remove(state.tempPath)
 		}

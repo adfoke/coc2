@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,6 +60,14 @@ type Client struct {
 	caCert     string
 	clientCert string
 	clientKey  string
+
+	// Reused HTTP client + resolved base URL so --wait polling reuses TCP/TLS
+	// connections instead of allocating a fresh http.Transport and re-reading
+	// certificate files on every poll tick.
+	initOnce sync.Once
+	httpCli  *http.Client
+	baseURL  string
+	initErr  error
 }
 
 // TLSFiles names the optional certificate material for the operator plane.
@@ -87,7 +96,9 @@ func (c *Client) tlsClientConfig() (*tls.Config, error) {
 		return nil, nil
 	}
 
-	cfg := &tls.Config{}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+	}
 	if c.insecure {
 		cfg.InsecureSkipVerify = true
 	}
@@ -125,6 +136,13 @@ func IsUDS(target string) bool {
 }
 
 func (c *Client) httpClient() (*http.Client, string, error) {
+	c.initOnce.Do(func() {
+		c.httpCli, c.baseURL, c.initErr = c.buildHTTPClient()
+	})
+	return c.httpCli, c.baseURL, c.initErr
+}
+
+func (c *Client) buildHTTPClient() (*http.Client, string, error) {
 	base := c.target
 	if IsUDS(c.target) {
 		path := c.target

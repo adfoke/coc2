@@ -21,7 +21,7 @@ const pruneInterval = 24 * time.Hour
 // returns per-table removal counts. Ordering matters: terminal tasks go
 // first, then their results are picked up as orphans in one pass.
 func (s *Store) PruneAudits(olderThan time.Time) (map[string]int64, error) {
-	cutoff := olderThan.UTC().Format(time.RFC3339Nano)
+	cutoff := formatTime(olderThan)
 
 	prunes := []struct {
 		key  string

@@ -32,7 +32,7 @@ func ResumeOffset(path string, chunkSize int) (int64, error) {
 // existing prefix and seeks to offset.
 func OpenPartialFile(path string, offset int64) (*os.File, error) {
 	if offset <= 0 {
-		return os.Create(path)
+		return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	}
 	if err := os.Truncate(path, offset); err != nil {
 		return nil, err

@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,11 +46,12 @@ type OpLogEntry struct {
 }
 
 const (
-	oplogMaxRequestBytes = 64 << 10 // read-cap for request bodies to summarize
-	oplogMaxSummaryChars = 512
-	oplogMaxRefChars     = 256
-	oplogMaxAgents       = 64
-	oplogMaxBodyCapture  = 8 << 10 // response bytes parsed for refs
+	maxOperatorRequestBytes = 4 << 20 // hard cap on operator write request bodies
+	oplogMaxRequestBytes    = 64 << 10
+	oplogMaxSummaryChars    = 512
+	oplogMaxRefChars        = 256
+	oplogMaxAgents          = 64
+	oplogMaxBodyCapture     = 8 << 10 // response bytes parsed for refs
 )
 
 // oplogBodyKeys are the JSON keys whose values are safe and useful to keep in
@@ -68,6 +71,7 @@ var oplogBodyKeys = map[string]bool{
 	"remote_path":  true,
 	"timeout_secs": true,
 	"priority":     true,
+	"spread_ms":    true,
 	"chunk_size":   true,
 }
 
@@ -187,14 +191,37 @@ func (s *Service) oplogMiddleware() gin.HandlerFunc {
 		reqID := common.NewID()
 		c.Header("X-Request-Id", reqID)
 
-		// Read the body to summarize, then hand it back to the handler
-		// intact. The summarize cap must never shrink what the handler
-		// sees, so anything past the cap is still buffered in full.
+		// Read the request body under a hard size bound so an oversized write
+		// request cannot exhaust server memory, then hand it back to the
+		// handler intact.
 		var bodyBytes []byte
 		if c.Request.Body != nil {
-			head, _ := io.ReadAll(io.LimitReader(c.Request.Body, oplogMaxRequestBytes))
-			tail, _ := io.ReadAll(c.Request.Body)
-			bodyBytes = append(head, tail...)
+			limited := http.MaxBytesReader(c.Writer, c.Request.Body, maxOperatorRequestBytes)
+			var readErr error
+			bodyBytes, readErr = io.ReadAll(limited)
+			if readErr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(readErr, &maxErr) {
+					c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+					peer := peerFromContext(c.Request.Context())
+					a := identifyOperator(c, peer, s.cfg.OperatorUDSPath)
+					s.appendOpLog(OpLogEntry{
+						RequestID:     reqID,
+						TS:            time.Now().UTC(),
+						Plane:         a.plane,
+						Actor:         actorDisplay(a),
+						UID:           a.uid,
+						PID:           a.pid,
+						Source:        a.source,
+						Method:        c.Request.Method,
+						Path:          c.Request.URL.Path,
+						Status:        http.StatusRequestEntityTooLarge,
+						OK:            false,
+						ParamsSummary: "request_body_too_large",
+					})
+					return
+				}
+			}
 			c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
@@ -206,6 +233,12 @@ func (s *Service) oplogMiddleware() gin.HandlerFunc {
 
 		status := rec.Status()
 		a := identifyOperator(c, peer, s.cfg.OperatorUDSPath)
+
+		// Decode request and response JSON once and reuse the parsed trees
+		// across summary, agent extraction, and ref extraction.
+		reqVal, reqParsed := parseJSONAny(bodyBytes)
+		respVal, _ := parseJSONAny(rec.body.Bytes())
+
 		entry := OpLogEntry{
 			RequestID:     reqID,
 			TS:            time.Now().UTC(),
@@ -218,10 +251,10 @@ func (s *Service) oplogMiddleware() gin.HandlerFunc {
 			Path:          c.Request.URL.Path,
 			Status:        status,
 			OK:            status < http.StatusBadRequest,
-			ParamsSummary: summarizeRequestBody(bodyBytes),
+			ParamsSummary: summarizeRequestParsed(bodyBytes, reqVal, reqParsed),
 		}
-		entry.Agents = extractAgents(bodyBytes, rec.body.Bytes())
-		entry.Ref = extractRefs(rec.body.Bytes())
+		entry.Agents = extractAgentsFromValues(reqVal, respVal)
+		entry.Ref = extractRefsFromValue(respVal)
 
 		s.appendOpLog(entry)
 	}
@@ -322,10 +355,73 @@ func (s *Service) logAgentEvent(conn *agentConn, ev agentEvent) {
 	})
 }
 
-// auditAgentEvent records an agent-plane event off the read path, so a slow
-// audit write can never stall the message loop.
+type agentAuditItem struct {
+	conn *agentConn
+	ev   agentEvent
+}
+
+// auditAgentEvent records an agent-plane event off the read path via a bounded
+// queue and an on-demand worker goroutine, so a slow audit write never stalls
+// the message loop, a flood cannot spawn unbounded goroutines, and Shutdown
+// drains queued entries before closing SQLite.
 func (s *Service) auditAgentEvent(conn *agentConn, ev agentEvent) {
-	go s.logAgentEvent(conn, ev)
+	s.auditMu.Lock()
+	if s.auditClosed || s.auditCh == nil {
+		s.auditMu.Unlock()
+		return
+	}
+	select {
+	case s.auditCh <- agentAuditItem{conn: conn, ev: ev}:
+	default:
+		s.auditMu.Unlock()
+		s.logger.Warn("agent audit queue full; dropping event",
+			zap.String("kind", ev.Kind),
+			zap.String("agent_id", ev.AgentID))
+		return
+	}
+	if !s.auditRunning {
+		s.auditRunning = true
+		s.auditWG.Add(1)
+		go s.drainAgentAudits()
+	}
+	s.auditMu.Unlock()
+}
+
+func (s *Service) drainAgentAudits() {
+	defer s.auditWG.Done()
+	for {
+		select {
+		case item := <-s.auditCh:
+			s.logAgentEvent(item.conn, item.ev)
+		default:
+			s.auditMu.Lock()
+			select {
+			case item := <-s.auditCh:
+				s.auditMu.Unlock()
+				s.logAgentEvent(item.conn, item.ev)
+			default:
+				s.auditRunning = false
+				s.auditMu.Unlock()
+				return
+			}
+		}
+	}
+}
+
+func (s *Service) stopAuditWorker(ctx context.Context) {
+	s.auditMu.Lock()
+	s.auditClosed = true
+	s.auditMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.auditWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 func (s *Service) appendOpLog(entry OpLogEntry) {
@@ -337,25 +433,51 @@ func (s *Service) appendOpLog(entry OpLogEntry) {
 	}
 }
 
+func parseJSONAny(raw []byte) (any, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var obj any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, false
+	}
+	return obj, true
+}
+
 // summarizeRequestBody renders a bounded, single-line description of a write
 // request body. Values for known operational keys are kept (they are the
 // evidence: which command, against which path, which members); unknown keys
 // appear by name only so nothing silently bloats the log.
 func summarizeRequestBody(raw []byte) string {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return ""
 	}
-	// Only the first oplogMaxRequestBytes are parsed; mark it so a reader
-	// knows the summary is a prefix view, not the whole request.
-	truncated := false
-	if len(raw) > oplogMaxRequestBytes {
-		raw = raw[:oplogMaxRequestBytes]
-		truncated = true
+	if len(trimmed) > oplogMaxRequestBytes {
+		return summarizeRequestParsed(raw, nil, false)
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		out := "body:" + truncateForLog(string(raw), 120)
+	val, ok := parseJSONAny(trimmed)
+	return summarizeRequestParsed(trimmed, val, ok)
+}
+
+func summarizeRequestParsed(raw []byte, parsed any, ok bool) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	// Only the first oplogMaxRequestBytes are parsed for summary; mark it so a
+	// reader knows the summary is a prefix view, not the whole request.
+	truncated := false
+	if len(trimmed) > oplogMaxRequestBytes {
+		trimmed = trimmed[:oplogMaxRequestBytes]
+		truncated = true
+		ok = false
+		parsed, ok = parseJSONAny(trimmed)
+	}
+	obj, isMap := parsed.(map[string]any)
+	if !ok || !isMap {
+		out := "body:" + truncateForLog(string(trimmed), 120)
 		if truncated {
 			out += " …"
 		}
@@ -410,19 +532,26 @@ func jsonValueBrief(v any) string {
 func truncateForLog(s string, max int) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
-	if len(s) <= max {
-		return s
+	cut, truncated := truncateBytes(s, max)
+	if !truncated {
+		return cut
 	}
-	return s[:max] + "…"
+	return cut + "…"
 }
 
 // extractAgents collects target agent ids from the request (agent_id,
 // agent_ids) and the response (per-task agent_id), deduplicated and capped.
 func extractAgents(reqBody, respBody []byte) []string {
+	reqVal, _ := parseJSONAny(reqBody)
+	respVal, _ := parseJSONAny(respBody)
+	return extractAgentsFromValues(reqVal, respVal)
+}
+
+func extractAgentsFromValues(reqVal, respVal any) []string {
 	set := map[string]struct{}{}
-	collectStringFields(reqBody, set, "agent_id")
-	collectStringArrayFields(reqBody, set, "agent_ids")
-	collectStringFields(respBody, set, "agent_id")
+	collectStringFieldsFrom(reqVal, set, "agent_id")
+	collectStringArrayFieldsFrom(reqVal, set, "agent_ids")
+	collectStringFieldsFrom(respVal, set, "agent_id")
 
 	out := make([]string, 0, len(set))
 	for id := range set {
@@ -435,9 +564,8 @@ func extractAgents(reqBody, respBody []byte) []string {
 	return out
 }
 
-func collectStringFields(raw []byte, set map[string]struct{}, key string) {
-	var obj any
-	if err := json.Unmarshal(raw, &obj); err != nil {
+func collectStringFieldsFrom(obj any, set map[string]struct{}, key string) {
+	if obj == nil {
 		return
 	}
 	walkJSON(obj, func(m map[string]any) {
@@ -447,12 +575,12 @@ func collectStringFields(raw []byte, set map[string]struct{}, key string) {
 	})
 }
 
-func collectStringArrayFields(raw []byte, set map[string]struct{}, key string) {
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
+func collectStringArrayFieldsFrom(obj any, set map[string]struct{}, key string) {
+	m, ok := obj.(map[string]any)
+	if !ok {
 		return
 	}
-	arr, ok := obj[key].([]any)
+	arr, ok := m[key].([]any)
 	if !ok {
 		return
 	}
@@ -466,8 +594,12 @@ func collectStringArrayFields(raw []byte, set map[string]struct{}, key string) {
 // extractRefs names the resources the operation produced: task ids, transfer
 // id, group id — pulled from any nesting depth of the response JSON.
 func extractRefs(respBody []byte) string {
-	var obj any
-	if err := json.Unmarshal(respBody, &obj); err != nil {
+	respVal, _ := parseJSONAny(respBody)
+	return extractRefsFromValue(respVal)
+}
+
+func extractRefsFromValue(obj any) string {
+	if obj == nil {
 		return ""
 	}
 	seen := map[string]struct{}{}
@@ -528,7 +660,7 @@ func (s *Store) AddOpLog(entry OpLogEntry) error {
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		entry.RequestID,
-		entry.TS.UTC().Format(time.RFC3339Nano),
+		formatTime(entry.TS),
 		entry.Plane,
 		entry.Actor,
 		entry.UID,
@@ -543,6 +675,11 @@ func (s *Store) AddOpLog(entry OpLogEntry) error {
 		entry.ParamsSummary,
 	)
 	return err
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 // OpLogQuery filters the audit trail. Empty/zero fields are unconstrained.
@@ -573,24 +710,24 @@ func (s *Store) RecentOpLogs(q OpLogQuery) ([]OpLogEntry, error) {
 		args = append(args, q.Actor)
 	}
 	if q.Agent != "" {
-		where = append(where, "agents_json LIKE ?")
-		args = append(args, "%\""+q.Agent+"\"%")
+		where = append(where, `agents_json LIKE ? ESCAPE '\'`)
+		args = append(args, "%\""+escapeLike(q.Agent)+"\"%")
 	}
 	if q.Path != "" {
 		where = append(where, "path = ?")
 		args = append(args, q.Path)
 	}
 	if q.Ref != "" {
-		where = append(where, "ref LIKE ?")
-		args = append(args, "%"+q.Ref+"%")
+		where = append(where, `ref LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(q.Ref)+"%")
 	}
 	if !q.Since.IsZero() {
 		where = append(where, "ts >= ?")
-		args = append(args, q.Since.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTime(q.Since))
 	}
 	if !q.Until.IsZero() {
 		where = append(where, "ts <= ?")
-		args = append(args, q.Until.UTC().Format(time.RFC3339Nano))
+		args = append(args, formatTime(q.Until))
 	}
 	if q.Failed {
 		where = append(where, "ok = 0")

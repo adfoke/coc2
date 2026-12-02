@@ -45,12 +45,21 @@ type Service struct {
 
 	mu         sync.RWMutex
 	clients    map[string]*agentConn
+	clientWG   sync.WaitGroup
 	transferMu sync.RWMutex
 	transfers  map[string]*transferState
 
 	reaperStop chan struct{}
 	reaperDone chan struct{}
 	reaperOnce sync.Once
+
+	// Bounded async queue for agent-plane audit events, drained cleanly on
+	// Shutdown before the SQLite store closes.
+	auditMu      sync.Mutex
+	auditCh      chan agentAuditItem
+	auditRunning bool
+	auditClosed  bool
+	auditWG      sync.WaitGroup
 
 	// releaseWake nudges reapLoop to recompute its release timer when a new
 	// deferred task lands: the fresh task may be due earlier than whatever the
@@ -79,7 +88,7 @@ type agentConn struct {
 	// sendMu guards sendClosed so sendMessage never writes to a closed
 	// channel (which panics). closeOnce/done stay separate: a hard close
 	// must remain safe to trigger from any goroutine at any time.
-	sendMu     sync.Mutex
+	sendMu     sync.RWMutex
 	sendClosed bool
 
 	// drained is closed by writeLoop when it stops writing, letting a
@@ -97,6 +106,10 @@ type agentConn struct {
 	// row reports the session length, which is the one thing the connect row
 	// and the current online flag cannot tell you after the fact.
 	registeredAt time.Time
+
+	// lastTouchUnixNano throttles periodic last_seen_at writes to SQLite so
+	// frequent pongs/heartbeats/acks don't fsync on every single frame.
+	lastTouchUnixNano atomic.Int64
 
 	// binaryOut flips to true once the hello exchange proves the peer
 	// speaks protobuf; reads always accept both framings by opcode.
@@ -206,6 +219,7 @@ func New(cfg Config, logger *zap.Logger) (*Service, error) {
 		transfers:   make(map[string]*transferState),
 		reaperStop:  make(chan struct{}),
 		reaperDone:  make(chan struct{}),
+		auditCh:     make(chan agentAuditItem, 1024),
 		releaseWake: make(chan struct{}, 1),
 	}
 
@@ -213,6 +227,12 @@ func New(cfg Config, logger *zap.Logger) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	closeStoreOnErr := true
+	defer func() {
+		if closeStoreOnErr {
+			_ = store.Close()
+		}
+	}()
 	svc.store = store
 	envelope := cfg.PluginsEnvelope
 	if envelope == 0 {
@@ -226,13 +246,19 @@ func New(cfg Config, logger *zap.Logger) (*Service, error) {
 	svc.agentEngine = svc.agentRoutes()
 	svc.engine = svc.operatorRoutes()
 	svc.httpSrv = &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: svc.agentEngine,
+		Addr:              cfg.ListenAddr,
+		Handler:           svc.agentEngine,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	if cfg.OperatorListen != "" {
 		svc.operatorSrv = &http.Server{
-			Addr:    cfg.OperatorListen,
-			Handler: svc.engine,
+			Addr:              cfg.OperatorListen,
+			Handler:           svc.engine,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 	}
 
@@ -250,6 +276,7 @@ func New(cfg Config, logger *zap.Logger) (*Service, error) {
 		return nil, errors.New("require_tls is set but no TLS certificate configured (tls_cert/tls_key)")
 	}
 
+	closeStoreOnErr = false
 	return svc, nil
 }
 
@@ -284,7 +311,15 @@ func (s *Service) Run() error {
 			errCh <- err
 		}()
 	}
-	return <-errCh
+	err := <-errCh
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		// One listener failed (e.g. port already in use): tear down sibling
+		// listeners and background loops so Run never leaks them.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	}
+	return err
 }
 
 func serveAgent(s *Service) error {
@@ -312,7 +347,7 @@ func (s *Service) listenOperatorUDS() error {
 			return fmt.Errorf("remove stale operator socket: %w", rmErr)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create operator socket dir: %w", err)
 	}
 
@@ -326,7 +361,10 @@ func (s *Service) listenOperatorUDS() error {
 	}
 	s.udsListener = ln
 	s.operatorUDSrv = &http.Server{
-		Handler: s.engine,
+		Handler:           s.engine,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 		// Attach kernel peer credentials (uid, pid on Linux) to every
 		// request context so the oplog can name the operator behind a
 		// tokenless UDS call. This is the only actor identity available
@@ -339,11 +377,6 @@ func (s *Service) listenOperatorUDS() error {
 }
 
 func (s *Service) Shutdown(ctx context.Context) error {
-	s.reaperOnce.Do(func() { close(s.reaperStop) })
-	select {
-	case <-s.reaperDone:
-	case <-ctx.Done():
-	}
 	if s.operatorUDSrv != nil {
 		_ = s.operatorUDSrv.Shutdown(ctx)
 	}
@@ -351,6 +384,37 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		_ = s.operatorSrv.Shutdown(ctx)
 	}
 	err := s.httpSrv.Shutdown(ctx)
+
+	// http.Server.Shutdown does not close hijacked WebSocket connections.
+	// Close every active agent session and wait for their readLoops to unwind
+	// before closing the SQLite store.
+	s.mu.RLock()
+	active := make([]*agentConn, 0, len(s.clients))
+	for _, c := range s.clients {
+		active = append(active, c)
+	}
+	s.mu.RUnlock()
+	for _, c := range active {
+		c.close()
+	}
+	clientsDone := make(chan struct{})
+	go func() {
+		s.clientWG.Wait()
+		close(clientsDone)
+	}()
+	select {
+	case <-clientsDone:
+	case <-ctx.Done():
+	}
+
+	s.reaperOnce.Do(func() { close(s.reaperStop) })
+	select {
+	case <-s.reaperDone:
+	case <-ctx.Done():
+	}
+
+	s.stopAuditWorker(ctx)
+
 	if s.cfg.OperatorUDSPath != "" {
 		_ = os.Remove(s.cfg.OperatorUDSPath)
 	}
@@ -392,6 +456,19 @@ func (s *Service) operatorRoutes() *gin.Engine {
 			return
 		}
 		c.JSON(http.StatusOK, agents)
+	})
+
+	engine.GET("/api/v1/agents/:id", func(c *gin.Context) {
+		agent, ok, err := s.store.Agent(c.Param("id"))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if !ok {
+			c.JSON(http.StatusNotFound, gin.H{"error": "agent not found"})
+			return
+		}
+		c.JSON(http.StatusOK, agent)
 	})
 
 	engine.GET("/api/v1/agents/:id/metrics", func(c *gin.Context) {
@@ -488,6 +565,20 @@ func (s *Service) operatorRoutes() *gin.Engine {
 		c.JSON(http.StatusOK, group)
 	})
 
+	engine.DELETE("/api/v1/groups/:id", func(c *gin.Context) {
+		id := c.Param("id")
+		deleted, err := s.store.DeleteGroup(id)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if !deleted {
+			c.JSON(http.StatusNotFound, gin.H{"error": "group not found"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"deleted": true, "id": id})
+	})
+
 	engine.GET("/api/v1/tasks", func(c *gin.Context) {
 		tasks, err := s.store.RecentTasks(queryLimit(c, 20, 100))
 		if err != nil {
@@ -503,12 +594,21 @@ func (s *Service) operatorRoutes() *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		cleanIDs := make([]string, 0, len(req.AgentIDs))
+		for _, rawID := range req.AgentIDs {
+			id := strings.TrimSpace(rawID)
+			if !validAgentID(id) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid agent id %q", truncateForLog(id, 64))})
+				return
+			}
+			cleanIDs = append(cleanIDs, id)
+		}
 		group := Group{
 			ID:          req.ID,
 			Name:        req.Name,
 			Description: req.Description,
-			AgentIDs:    req.AgentIDs,
-			MemberCount: len(req.AgentIDs),
+			AgentIDs:    cleanIDs,
+			MemberCount: len(cleanIDs),
 			CreatedAt:   time.Now().UTC(),
 		}
 		if group.ID == "" {
@@ -538,6 +638,11 @@ func (s *Service) operatorRoutes() *gin.Engine {
 		var req taskRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		req.AgentID = strings.TrimSpace(req.AgentID)
+		if !validAgentID(req.AgentID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid agent id %q", truncateForLog(req.AgentID, 64))})
 			return
 		}
 		if req.TimeoutSecs <= 0 {
@@ -633,6 +738,11 @@ func (s *Service) operatorRoutes() *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		req.AgentID = strings.TrimSpace(req.AgentID)
+		if !validAgentID(req.AgentID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid agent id %q", truncateForLog(req.AgentID, 64))})
+			return
+		}
 		transfer, err := s.startUpload(req.AgentID, req.LocalPath, req.RemotePath, req.ChunkSize)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -645,6 +755,11 @@ func (s *Service) operatorRoutes() *gin.Engine {
 		var req fileTransferRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		req.AgentID = strings.TrimSpace(req.AgentID)
+		if !validAgentID(req.AgentID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid agent id %q", truncateForLog(req.AgentID, 64))})
 			return
 		}
 		transfer, err := s.startDownload(req.AgentID, req.RemotePath, req.LocalPath, req.ChunkSize)
@@ -763,11 +878,13 @@ func (s *Service) handleAgentWS(c *gin.Context) {
 	agent := &agentConn{
 		conn:       conn,
 		remoteAddr: c.Request.RemoteAddr,
-		send:       make(chan wsFrame, 16),
+		send:       make(chan wsFrame, 64),
 		done:       make(chan struct{}),
 		drained:    make(chan struct{}),
 		service:    s,
 	}
+	s.clientWG.Add(1)
+	defer s.clientWG.Done()
 	go agent.writeLoop()
 	agent.readLoop()
 }
@@ -866,7 +983,9 @@ func (s *Service) dispatchReadyTasks(now time.Time) {
 }
 
 // dispatchQueuedTask sends one due task to its agent, if that agent is
-// connected, and marks it dispatched.
+// connected, and marks it dispatched. A bounded send timeout ensures one
+// stalled agent cannot freeze reapLoop and delay deferred work for the whole
+// fleet.
 func (s *Service) dispatchQueuedTask(task protocol.Task) error {
 	s.mu.RLock()
 	client, ok := s.clients[task.AgentID]
@@ -875,31 +994,25 @@ func (s *Service) dispatchQueuedTask(task protocol.Task) error {
 		// Offline: stay queued and let the reconnect path deliver it.
 		return nil
 	}
-	if err := client.sendTask(task); err != nil {
-		// The client may be tearing down. Leave the task queued; the next
-		// tick (or a reconnect) retries.
+	sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := client.sendTaskContext(sendCtx, task); err != nil {
+		// The client may be stalled or tearing down. Leave the task queued;
+		// the next tick (or a reconnect) retries.
 		return err
 	}
 	return s.store.MarkDispatched(task.ID)
 }
 
-func (s *Service) register(client *agentConn, hello protocol.AgentHello) ([]protocol.Task, error) {
-	client.id = hello.AgentID
-	client.meta = hello
-	client.registeredAt = time.Now().UTC()
+// touchMinInterval throttles periodic last_seen_at writes to SQLite so high
+// frequency pongs/heartbeats/acks do not serialize the store on every frame.
+const touchMinInterval = 15 * time.Second
 
-	s.mu.Lock()
-	old := s.clients[hello.AgentID]
-	s.clients[hello.AgentID] = client
-	s.mu.Unlock()
-
-	// Retire the previous session outside the hub lock: a graceful close may
-	// wait for the queue to flush, and the hub must not stall behind a slow
-	// or malicious peer.
-	if old != nil && old != client {
-		old.drainThenClose()
-	}
-
+// prepareRegistration persists the agent's online state and fetches its queued
+// tasks before the connection is published to s.clients, so hello_ack is always
+// enqueued as the first outbound frame.
+func (s *Service) prepareRegistration(client *agentConn, hello protocol.AgentHello) ([]protocol.Task, error) {
+	now := time.Now().UTC()
 	if err := s.store.UpsertAgent(AgentState{
 		AgentID:     hello.AgentID,
 		Hostname:    hello.Hostname,
@@ -908,18 +1021,66 @@ func (s *Service) register(client *agentConn, hello protocol.AgentHello) ([]prot
 		Tags:        hello.Tags,
 		Fingerprint: hello.Fingerprint,
 		Online:      true,
-		LastSeenAt:  time.Now().UTC(),
+		LastSeenAt:  now,
 		ConnectedAt: hello.ConnectedAt,
 	}); err != nil {
 		return nil, err
 	}
 
-	return s.store.PendingTasks(hello.AgentID)
+	pending, err := s.store.PendingTasks(hello.AgentID)
+	if err != nil {
+		return nil, err
+	}
+
+	client.id = hello.AgentID
+	client.meta = hello
+	client.registeredAt = now
+	client.lastTouchUnixNano.Store(now.UnixNano())
+	return pending, nil
+}
+
+// publishClient exposes client in s.clients and retires any superseded session
+// outside the hub lock.
+func (s *Service) publishClient(client *agentConn) {
+	s.mu.Lock()
+	old := s.clients[client.id]
+	s.clients[client.id] = client
+	s.mu.Unlock()
+
+	if old != nil && old != client {
+		old.drainThenClose()
+	}
+}
+
+func (s *Service) register(client *agentConn, hello protocol.AgentHello) ([]protocol.Task, error) {
+	pending, err := s.prepareRegistration(client, hello)
+	if err != nil {
+		return nil, err
+	}
+	s.publishClient(client)
+	return pending, nil
 }
 
 func (s *Service) touch(agentID string) {
 	if err := s.store.SetAgentOnline(agentID, true, time.Now().UTC()); err != nil {
 		s.logger.Warn("touch agent", zap.String("agent_id", agentID), zap.Error(err))
+	}
+}
+
+func (s *Service) touchConn(client *agentConn) {
+	if client == nil || client.id == "" {
+		return
+	}
+	now := time.Now().UTC()
+	prev := client.lastTouchUnixNano.Load()
+	if prev > 0 && now.UnixNano()-prev < int64(touchMinInterval) {
+		return
+	}
+	if !client.lastTouchUnixNano.CompareAndSwap(prev, now.UnixNano()) {
+		return
+	}
+	if err := s.store.SetAgentOnline(client.id, true, now); err != nil {
+		s.logger.Warn("touch agent", zap.String("agent_id", client.id), zap.Error(err))
 	}
 }
 
@@ -1000,11 +1161,14 @@ func (s *Service) createTask(agentID, command string, timeoutSecs, priority int,
 	// same task be denied after its id was already handed back to the caller,
 	// which is worse than either answer on its own.
 	decision := s.plugins.Decide(context.Background(), "task_dispatch", task, common.PluginDecisionTimeout)
-	if decision.Decision != decisionAllow {
-		// Every non-plain outcome is audited, including the fail-open ones.
-		// A timeout that allowed the task anyway is exactly the thing an
-		// operator has to be able to find later ("why did the blocklist not
-		// stop this?").
+	for _, f := range decision.Failures {
+		// Every fail-open fault along the chain is audited, even when a later
+		// plugin allowed or denied the task.
+		s.recordDispatchDecision(task, f)
+	}
+	if !decision.Allowed {
+		s.recordDispatchDecision(task, decision)
+	} else if len(decision.Failures) == 0 && decision.Decision != decisionAllow {
 		s.recordDispatchDecision(task, decision)
 	}
 	if !decision.Allowed {

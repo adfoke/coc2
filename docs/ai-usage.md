@@ -87,11 +87,13 @@ coc2 tasks cancel <task_id>   # 会终止 agent 上整棵进程树
 coc2 groups create --name web --agents a1,a2
 coc2 groups add <group_id> a3 a4
 coc2 groups remove <group_id> a2
+coc2 groups delete <group_id>
 ```
 
 ## 陷阱清单
 
-- `--exec-timeout`（任务执行超时，秒，默认 60）≠ 全局 `-timeout`（HTTP 请求超时，duration，默认 30s）≠ `--wait-timeout`（CLI 侧轮询预算，默认 90s，固定值不随 exec 联动）。批量或长命令记得 `--wait-timeout` 给足；超了返回 exit 1 + `wait_timeout`，任务本身可能还在跑——用 `tasks get` 续查。
+- `--exec-timeout`（任务执行超时，秒，默认 60）≠ 全局 `-timeout`（HTTP 请求超时，duration，默认 30s）≠ `--wait-timeout`（CLI 侧轮询预算，默认 90s，固定值不随 exec 联动）。批量 `--wait` 对全部目标共享同一个 `--wait-timeout` 预算；若超时，stdout 仍会输出当前所有目标的 `results[]`（含已完成与未完成状态），同时返回 exit 1 + `wait_timeout`，任务本身可能还在跑——用 `tasks get` 续查。
+- 多个 `--tag` 条件采用 **AND（交集）** 语义，且裸 key（如 `--tag env`）会同时匹配 `env` 与 `env=*`，与 `agents list --filter` 保持一致。
 - `run` 不带 `--wait` 只代表「已送达 agent」，不代表已执行完（至多一次语义，dispatch 即算数）。
 - 空列表统一返回 `[]`（S5 后 server 已修复 null→[]；若对端是旧版 server，解析仍建议兜 `null`）。
 - `groups add/remove` 是多轮读-改-写，并发下可能互相覆盖成员。

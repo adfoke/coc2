@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"time"
@@ -11,16 +12,27 @@ import (
 	"coc2/internal/protocol"
 )
 
+const preAuthHelloTimeout = 10 * time.Second
+
 func (a *agentConn) readLoop() {
 	defer a.service.unregister(a)
 
 	a.conn.SetReadLimit(16 << 20)
-	a.conn.SetReadDeadline(time.Now().Add(a.service.cfg.PongWait))
+	// Unauthenticated peers get a short, non-renewable deadline to complete
+	// hello. Pong frames MUST NOT extend it before auth, otherwise a hostile
+	// client that answers WebSocket pings without sending hello can pin two
+	// goroutines and a socket forever.
+	preAuthWait := preAuthHelloTimeout
+	if a.service.cfg.PongWait > 0 && a.service.cfg.PongWait < preAuthWait {
+		preAuthWait = a.service.cfg.PongWait
+	}
+	a.conn.SetReadDeadline(time.Now().Add(preAuthWait))
 	a.conn.SetPongHandler(func(string) error {
-		a.conn.SetReadDeadline(time.Now().Add(a.service.cfg.PongWait))
-		if a.id != "" {
-			a.service.touch(a.id)
+		if a.id == "" {
+			return nil
 		}
+		a.conn.SetReadDeadline(time.Now().Add(a.service.cfg.PongWait))
+		a.service.touchConn(a)
 		return nil
 	})
 
@@ -33,6 +45,10 @@ func (a *agentConn) readLoop() {
 		in, err := protocol.DecodeFrame(opcode, raw)
 		if err != nil {
 			a.service.logger.Warn("bad frame", zap.String("agent_id", a.id), zap.Int("opcode", opcode), zap.Error(err))
+			if a.id == "" {
+				// Pre-auth garbage gets no second chance.
+				return
+			}
 			continue
 		}
 
@@ -60,7 +76,11 @@ func (a *agentConn) readLoop() {
 			hello, err := protocol.PayloadOf[protocol.AgentHello](in)
 			if err != nil {
 				a.sendProtocolError("bad_hello", err.Error())
-				continue
+				return
+			}
+			if !validAgentID(hello.AgentID) {
+				a.sendProtocolError("bad_hello", "invalid agent_id")
+				return
 			}
 			if subtle.ConstantTimeCompare([]byte(hello.Token), []byte(a.service.cfg.AuthToken)) != 1 {
 				a.service.logAgentAuthFailure(a.remoteAddr, hello.AgentID)
@@ -72,12 +92,18 @@ func (a *agentConn) readLoop() {
 			// hello_ack, so the ack itself already uses the new framing.
 			a.binaryOut.Store(hello.ProtoVersion >= protocol.BinaryWireVersion)
 
-			pending, err := a.service.register(a, hello)
+			pending, err := a.service.prepareRegistration(a, hello)
 			if err != nil {
 				a.sendProtocolError("register_failed", err.Error())
 				return
 			}
 
+			// Authenticated: switch from the short pre-auth deadline to the
+			// normal session heartbeat window.
+			a.conn.SetReadDeadline(time.Now().Add(a.service.cfg.PongWait))
+
+			// Queue hello_ack BEFORE publishing this connection to s.clients so
+			// concurrent dispatches can never overtake hello_ack on the wire.
 			ack := protocol.HelloAck{
 				ServerTime:   time.Now().UTC(),
 				AgentID:      hello.AgentID,
@@ -87,6 +113,23 @@ func (a *agentConn) readLoop() {
 				a.requeueTasks(pending)
 				return
 			}
+			a.service.publishClient(a)
+
+			// Pick up any task queued in the narrow window between
+			// prepareRegistration and publishClient, deduplicated by task ID.
+			if extra, err := a.service.store.PendingTasks(hello.AgentID); err == nil && len(extra) > 0 {
+				seen := make(map[string]struct{}, len(pending))
+				for _, t := range pending {
+					seen[t.ID] = struct{}{}
+				}
+				for _, t := range extra {
+					if _, dup := seen[t.ID]; !dup {
+						pending = append(pending, t)
+						seen[t.ID] = struct{}{}
+					}
+				}
+			}
+
 			for i, task := range pending {
 				if err := a.sendTask(task); err != nil {
 					a.requeueTasks(pending[i:])
@@ -123,7 +166,7 @@ func (a *agentConn) readLoop() {
 				a.sendProtocolError("bad_heartbeat", err.Error())
 				continue
 			}
-			a.service.touch(a.id)
+			a.service.touchConn(a)
 		case protocol.TypeTaskResult:
 			result, err := protocol.PayloadOf[protocol.TaskResult](in)
 			if err != nil {
@@ -140,15 +183,15 @@ func (a *agentConn) readLoop() {
 				continue
 			}
 			if !applied {
-				// Already final, owned by another agent, or unknown. The
-				// store refused it, so nothing was changed — but the attempt
-				// is exactly what an investigator needs to see.
+				// Already final, owned by another agent, invalid status, or
+				// unknown. The store refused it, so nothing was changed — but
+				// the attempt is exactly what an investigator needs to see.
 				a.service.logger.Warn("discarded result for non-live task",
 					zap.String("task_id", result.TaskID),
 					zap.String("agent_id", a.id))
 			}
 			a.service.plugins.Trigger("task_result", result)
-			a.service.touch(a.id)
+			a.service.touchConn(a)
 			a.service.auditAgentEvent(a, agentEvent{
 				Kind:    "task_result",
 				AgentID: a.id,
@@ -161,7 +204,7 @@ func (a *agentConn) readLoop() {
 				a.sendProtocolError("bad_task_ack", err.Error())
 				continue
 			}
-			a.service.touch(a.id)
+			a.service.touchConn(a)
 		case protocol.TypeMetricsReport:
 			report, err := protocol.PayloadOf[protocol.MetricsReport](in)
 			if err != nil {
@@ -178,30 +221,30 @@ func (a *agentConn) readLoop() {
 				a.sendProtocolError("bad_transfer_start", err.Error())
 				continue
 			}
-			a.service.handleTransferStart(start)
+			a.service.handleTransferStart(a.id, start)
 		case protocol.TypeFileTransferChunk:
 			chunk, err := protocol.PayloadOf[protocol.FileTransferChunk](in)
 			if err != nil {
 				a.sendProtocolError("bad_transfer_chunk", err.Error())
 				continue
 			}
-			a.service.handleTransferChunk(chunk)
+			a.service.handleTransferChunk(a.id, chunk)
 		case protocol.TypeFileTransferResume:
 			resume, err := protocol.PayloadOf[protocol.FileTransferResume](in)
 			if err != nil {
 				a.sendProtocolError("bad_transfer_resume", err.Error())
 				continue
 			}
-			a.service.handleTransferResume(resume)
+			a.service.handleTransferResume(a.id, resume)
 		case protocol.TypeFileTransferDone:
 			done, err := protocol.PayloadOf[protocol.FileTransferDone](in)
 			if err != nil {
 				a.sendProtocolError("bad_transfer_done", err.Error())
 				continue
 			}
-			live := a.service.handleTransferDone(done)
-			// A done for an id the server is not tracking is either a stale
-			// frame or someone guessing ids; either way it is audit-worthy.
+			live := a.service.handleTransferDone(a.id, done)
+			// A done for an id the server is not tracking (or owned by another
+			// agent) is either a stale frame or tampering; audit it either way.
 			a.service.auditAgentEvent(a, agentEvent{
 				Kind:    "transfer_done",
 				AgentID: a.id,
@@ -250,6 +293,10 @@ func (a *agentConn) sendTask(task protocol.Task) error {
 	return a.sendMessage(protocol.TypeTaskDispatch, task)
 }
 
+func (a *agentConn) sendTaskContext(ctx context.Context, task protocol.Task) error {
+	return a.sendMessageContext(ctx, protocol.TypeTaskDispatch, task)
+}
+
 func (a *agentConn) sendProtocolError(code, message string) {
 	_ = a.sendMessage(protocol.TypeError, protocol.ErrorMessage{
 		Code:    code,
@@ -258,6 +305,10 @@ func (a *agentConn) sendProtocolError(code, message string) {
 }
 
 func (a *agentConn) sendMessage(msgType string, payload any) error {
+	return a.sendMessageContext(context.Background(), msgType, payload)
+}
+
+func (a *agentConn) sendMessageContext(ctx context.Context, msgType string, payload any) error {
 	var frame wsFrame
 	if a.binaryOut.Load() {
 		data, err := protocol.MarshalBinaryEnvelope(msgType, payload)
@@ -274,9 +325,10 @@ func (a *agentConn) sendMessage(msgType string, payload any) error {
 	}
 
 	// sendMu serializes against closeSend, which closes the channel: a send
-	// on a closed channel panics, so the two must not interleave.
-	a.sendMu.Lock()
-	defer a.sendMu.Unlock()
+	// on a closed channel panics, so the two must not interleave. Using a
+	// read lock allows concurrent senders while still excluding closeSend.
+	a.sendMu.RLock()
+	defer a.sendMu.RUnlock()
 	if a.sendClosed {
 		return websocket.ErrCloseSent
 	}
@@ -291,6 +343,8 @@ func (a *agentConn) sendMessage(msgType string, payload any) error {
 		// killed every file transfer over ~4 MB — the writeLoop lags the
 		// TCP sender on real links, and upload pumps outran it.)
 		return websocket.ErrCloseSent
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

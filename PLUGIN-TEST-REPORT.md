@@ -1,7 +1,7 @@
 # 插件模块测试报告
 
 **被测版本**：`9125d42` *Add the WAN test report these fixes came from*（工作区干净）
-**测试者**：Alma（受 john 授权，使用 LA 2 VPS `216.234.143.109` + 本机 Mac）
+**测试者**：Alma（受 john 授权，使用 LA 2 VPS `198.51.100.10` + 本机 Mac）
 **日期**：2026-10-16
 **范围**：`internal/server/plugins.go`（`PluginManager`）、四个钩子的调用点、钩子负载、
 `plugins list` / `metrics overview` 里的插件观测量。
@@ -27,7 +27,7 @@
 
 | 角色 | 主机 | 位置 | 说明 |
 |---|---|---|---|
-| Server A（功能验收） | `216.234.143.109` | 美国 LA | agent 面 `:18080`、operator `:18081`；插件目录含 4 个条目 |
+| Server A（功能验收） | `198.51.100.10` | 美国 LA | agent 面 `:18080`、operator `:18081`；插件目录含 4 个条目 |
 | Server B（缺陷量测） | 同上 | 美国 LA | `:18082/:18083`；插件是两个"形状不同"的挂死插件 |
 | Agent `la2-node` | 同上 | 美国 LA | 与本机 server 回连（loopback） |
 | Agent `mac-node` | 本机 Mac | 中国·家宽 NAT 后 | **跨洋**回连 `ws://…:18080` |
@@ -67,8 +67,8 @@ plugins/subdir/30-nested.sh 可执行但在子目录里
 
 ```jsonc
 // agent_connected
-{"agent_id":"mac-node","hostname":"Johns-MacBook-Air.local","os":"darwin","arch":"arm64",
- "ip_addrs":["192.168.31.212"],"tags":["env=mac","role=test"],
+{"agent_id":"mac-node","hostname":"dev-mac.local","os":"darwin","arch":"arm64",
+ "ip_addrs":["192.0.2.15"],"tags":["env=mac","role=test"],
  "fingerprint":"4fcab5d2…4172","version":"v0.4.0","connected_at":"2026-10-15T21:33:32.295763Z"}
 // task_result（stdout 已被 agent 侧截断到 1 MiB 上限）
 {"task_id":"02cf2048c5efb186","agent_id":"mac-node","status":"success","exit_code":0,
@@ -251,7 +251,7 @@ _, err := cmd.CombinedOutput()   // 与 internal/server/plugins.go 同一条路�
 
 ## 7. 测试痕迹与清理
 
-- **LA 2 (`216.234.143.109`)**：测试目录 `/root/coc2-plugin-test` 与上传包已删除；
+- **LA 2 (`198.51.100.10`)**：测试目录 `/root/coc2-plugin-test` 与上传包已删除；
   ufw 里为本次加的两条规则（18080/18081 仅本机出口 IP）已删除并核对回原始 6 条；
   18080–18083 **无监听**；`pgrep` 无 coc2 进程。
 - **原有服务未受影响**：`nginx` / `agentshare` 全程 active，`agentshare /healthz` 200，
@@ -314,7 +314,7 @@ _, err := cmd.CombinedOutput()   // 与 internal/server/plugins.go 同一条路�
 | `sleep 8 &` + `exec sleep 300` | **8.30s**（迟到 3.3s） | **5.00s** ✅ |
 | `sleep 12 &` + `exit 0`（成功） | **12.29s**，`err=nil` → **完全静默** | **2.31s**，`plugin hook left processes behind` ✅ |
 
-### 8.4 真机复验（LA 2 `216.234.143.109`，修复后的二进制）
+### 8.4 真机复验（LA 2 `198.51.100.10`，修复后的二进制）
 
 一个 `agent_connected` 事件同时触发三个缺陷形状的插件，从事件时刻起算：
 

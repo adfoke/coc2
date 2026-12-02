@@ -8,6 +8,11 @@ import "time"
 // operator explicitly opts in.
 const DefaultAuthToken = "coc2-dev-token"
 
+// DefaultAPIToken is the development operator-plane token baked into
+// config.yaml. Like DefaultAuthToken, it is public knowledge and must not be
+// used when the operator plane is exposed over TCP.
+const DefaultAPIToken = "coc2-api-token"
+
 // DefaultAuditRetentionDays is how long finalized task history, completed
 // transfer audit rows, and oplog entries are kept when the operator has not
 // chosen a window. Two weeks is enough to answer "what happened during the

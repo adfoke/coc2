@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -124,6 +124,8 @@ func (s *Store) Close() error {
 func (s *Store) init() error {
 	stmts := []string{
 		`PRAGMA journal_mode = WAL;`,
+		`PRAGMA synchronous = NORMAL;`,
+		`PRAGMA temp_store = MEMORY;`,
 		`PRAGMA busy_timeout = 5000;`,
 		`PRAGMA foreign_keys = ON;`,
 		`CREATE TABLE IF NOT EXISTS agents (
@@ -221,8 +223,12 @@ func (s *Store) init() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_oplog_ts ON oplog(ts DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_agent_state_created ON tasks(agent_id, state, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_state_created ON tasks(state, created_at);`,
 		`CREATE INDEX IF NOT EXISTS idx_group_members_agent ON group_members(agent_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_transfer_audit_agent_created ON transfer_audit(agent_id, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_transfer_audit_created ON transfer_audit(created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_transfer_audit_completed ON transfer_audit(completed_at);`,
 	}
 
 	for _, stmt := range stmts {
@@ -235,6 +241,9 @@ func (s *Store) init() error {
 	}
 	if err := s.migrateTasks(); err != nil {
 		return fmt.Errorf("migrate tasks: %w", err)
+	}
+	if err := s.migrateTimestamps(); err != nil {
+		return fmt.Errorf("migrate timestamps: %w", err)
 	}
 	return nil
 }
@@ -283,7 +292,10 @@ func (s *Store) migrateAgentMetrics() error {
 		}
 	}
 
-	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent_time ON agent_metrics(agent_id, timestamp);`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent_time ON agent_metrics(agent_id, timestamp);`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_metrics_agent_time_id ON agent_metrics(agent_id, timestamp DESC, id DESC);`)
 	return err
 }
 
@@ -332,6 +344,93 @@ func (s *Store) migrateTasks() error {
 	// idempotent across restarts.
 	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_state_release ON tasks(state, release_at);`)
 	return err
+}
+
+// migrateTimestamps rewrites legacy variable-width RFC3339Nano timestamps
+// (which drop trailing fractional zeros and therefore mis-compare under
+// SQLite string ordering because 'Z' > '.' and 'Z' > '0'..'9') into the
+// fixed-width 30-character sqliteTimeFormat. On a database whose rows are
+// already normalized this issues zero writes.
+func (s *Store) migrateTimestamps() error {
+	targets := []struct {
+		table string
+		col   string
+	}{
+		{"agents", "last_seen_at"},
+		{"agents", "connected_at"},
+		{"tasks", "created_at"},
+		{"tasks", "dispatched_at"},
+		{"tasks", "release_at"},
+		{"task_results", "completed_at"},
+		{"groups", "created_at"},
+		{"agent_metrics", "timestamp"},
+		{"transfer_audit", "created_at"},
+		{"transfer_audit", "completed_at"},
+		{"oplog", "ts"},
+	}
+
+	type patch struct {
+		rowid int64
+		val   string
+	}
+	for _, tgt := range targets {
+		rows, err := s.db.Query(
+			`SELECT rowid, ` + tgt.col + ` FROM ` + tgt.table +
+				` WHERE ` + tgt.col + ` IS NOT NULL AND ` + tgt.col + ` != '' AND length(` + tgt.col + `) != 30`,
+		)
+		if err != nil {
+			return err
+		}
+		var patches []patch
+		for rows.Next() {
+			var (
+				rowid int64
+				raw   string
+			)
+			if err := rows.Scan(&rowid, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				continue
+			}
+			norm := formatTime(parsed)
+			if norm != raw {
+				patches = append(patches, patch{rowid: rowid, val: norm})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		if len(patches) == 0 {
+			continue
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		stmt, err := tx.Prepare(`UPDATE ` + tgt.table + ` SET ` + tgt.col + ` = ? WHERE rowid = ?`)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		for _, p := range patches {
+			if _, err := stmt.Exec(p.val, p.rowid); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) tableHasColumn(table, column string) (bool, error) {
@@ -420,9 +519,9 @@ func (s *Store) Agents() ([]AgentState, error) {
 			a.online,
 			COALESCE(a.last_seen_at, ''),
 			COALESCE(a.connected_at, ''),
-			COALESCE(SUM(CASE WHEN t.state = 'queued' THEN 1 ELSE 0 END), 0) AS pending_count
+			COUNT(t.id) AS pending_count
 		FROM agents a
-		LEFT JOIN tasks t ON t.agent_id = a.agent_id
+		LEFT JOIN tasks t ON t.agent_id = a.agent_id AND t.state = 'queued'
 		GROUP BY a.agent_id, a.hostname, a.os, a.arch, a.tags_json, a.fingerprint, a.online, a.last_seen_at, a.connected_at
 		ORDER BY a.agent_id
 	`)
@@ -464,6 +563,57 @@ func (s *Store) Agents() ([]AgentState, error) {
 	return items, rows.Err()
 }
 
+// Agent fetches a single agent by id along with its queued task count.
+func (s *Store) Agent(agentID string) (AgentState, bool, error) {
+	row := s.db.QueryRow(`
+		SELECT
+			a.agent_id,
+			a.hostname,
+			a.os,
+			a.arch,
+			a.tags_json,
+			a.fingerprint,
+			a.online,
+			COALESCE(a.last_seen_at, ''),
+			COALESCE(a.connected_at, ''),
+			COUNT(t.id) AS pending_count
+		FROM agents a
+		LEFT JOIN tasks t ON t.agent_id = a.agent_id AND t.state = 'queued'
+		WHERE a.agent_id = ?
+		GROUP BY a.agent_id, a.hostname, a.os, a.arch, a.tags_json, a.fingerprint, a.online, a.last_seen_at, a.connected_at
+	`, agentID)
+
+	var (
+		item        AgentState
+		tagsJSON    string
+		onlineInt   int
+		lastSeenRaw string
+		connRaw     string
+	)
+	if err := row.Scan(
+		&item.AgentID,
+		&item.Hostname,
+		&item.OS,
+		&item.Arch,
+		&tagsJSON,
+		&item.Fingerprint,
+		&onlineInt,
+		&lastSeenRaw,
+		&connRaw,
+		&item.PendingCount,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return AgentState{}, false, nil
+		}
+		return AgentState{}, false, err
+	}
+	item.Online = onlineInt == 1
+	item.Tags = decodeTags(tagsJSON)
+	item.LastSeenAt = parseNullTime(lastSeenRaw)
+	item.ConnectedAt = parseNullTime(connRaw)
+	return item, true, nil
+}
+
 // AddTask inserts a task, or resets an existing one to 'queued'. releaseAt
 // optionally defers the task: a non-zero value records when it may leave the
 // queue, and NULL (zero releaseAt) means "available right now". The value is
@@ -485,7 +635,7 @@ func (s *Store) AddTask(task protocol.Task, releaseAt time.Time) error {
 			state = excluded.state,
 			release_at = excluded.release_at,
 			dispatched_at = NULL
-	`, task.ID, task.AgentID, task.Type, task.Command, task.TimeoutSecs, task.Priority, task.CreatedAt.UTC().Format(time.RFC3339Nano), "queued", formatNullTime(releaseAt))
+	`, task.ID, task.AgentID, task.Type, task.Command, task.TimeoutSecs, task.Priority, formatTime(task.CreatedAt), "queued", formatNullTime(releaseAt))
 	return err
 }
 
@@ -502,7 +652,7 @@ func (s *Store) PendingTasks(agentID string) ([]protocol.Task, error) {
 			WHERE agent_id = ? AND state = 'queued'
 			  AND (release_at IS NULL OR release_at <= ?)
 			ORDER BY priority DESC, created_at ASC
-		`, agentID, time.Now().UTC().Format(time.RFC3339Nano))
+		`, agentID, formatTime(time.Now()))
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +691,7 @@ func (s *Store) ReadyQueuedTasks(now time.Time) ([]queuedTask, error) {
 		FROM tasks
 		WHERE state = 'queued' AND release_at IS NOT NULL AND release_at <= ?
 		ORDER BY priority DESC, created_at ASC
-	`, now.UTC().Format(time.RFC3339Nano))
+	`, formatTime(now))
 	if err != nil {
 		return nil, err
 	}
@@ -576,16 +726,16 @@ func (s *Store) ReadyQueuedTasks(now time.Time) ([]queuedTask, error) {
 // Those tasks are instead replayed by PendingTasks when the agent reconnects,
 // which is a path the scheduler neither needs nor should duplicate.
 //
-// The comparison is a string compare on RFC3339Nano, the exact form AddTask
-// writes; a time.Time argument would be persisted by modernc/sqlite with a
-// space separator, which sorts below every "T" timestamp and would silently
-// return the wrong row.
+// The comparison is a fixed-width UTC string compare (sqliteTimeFormat), the
+// exact form AddTask writes: variable-width RFC3339Nano drops trailing zeros
+// and mis-orders timestamps within the same second because 'Z' > '.' and
+// 'Z' > '0'..'9'.
 func (s *Store) NextDeferredRelease(now time.Time) (time.Time, bool, error) {
 	var raw sql.NullString
 	err := s.db.QueryRow(`
 		SELECT MIN(release_at) FROM tasks
 		WHERE state = 'queued' AND release_at IS NOT NULL AND release_at > ?
-	`, now.UTC().Format(time.RFC3339Nano)).Scan(&raw)
+	`, formatTime(now)).Scan(&raw)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -602,7 +752,7 @@ func (s *Store) NextDeferredRelease(now time.Time) (time.Time, bool, error) {
 func (s *Store) MarkDispatched(taskID string) error {
 	_, err := s.db.Exec(
 		`UPDATE tasks SET state = 'dispatched', dispatched_at = ? WHERE id = ? AND state = 'queued'`,
-		time.Now().UTC().Format(time.RFC3339Nano), taskID,
+		formatTime(time.Now()), taskID,
 	)
 	return err
 }
@@ -694,7 +844,7 @@ func (s *Store) markTaskFinal(taskID, agentID, status, stderr string, at time.Ti
 			status = excluded.status,
 			stderr = excluded.stderr,
 			completed_at = excluded.completed_at
-	`, taskID, agentID, status, stderr, at.UTC().Format(time.RFC3339Nano)); err != nil {
+	`, taskID, agentID, status, stderr, formatTime(at)); err != nil {
 		return false, err
 	}
 
@@ -714,12 +864,27 @@ const terminalTaskStates = `'success','failed','timeout','canceled'`
 // ordered by the database — the result must not be lost to that race.
 const nonTerminalTaskStates = `('queued','dispatched','cancel_requested')`
 
+// isTerminalTaskState checks the closed set of valid terminal task states so a
+// buggy or compromised agent cannot write arbitrary or non-terminal states via
+// SaveResult.
+func isTerminalTaskState(status string) bool {
+	switch status {
+	case "success", "failed", "timeout", "canceled":
+		return true
+	}
+	return false
+}
+
 // SaveResult records a task result reported by an agent. The write is
 // conditional on the task still being non-terminal AND belonging to the
 // reporting agent, so a forged or late result can neither invent a task nor
 // overwrite a finalized outcome. It returns applied=false when the task was
-// already terminal, belonged to a different agent, or does not exist.
+// already terminal, belonged to a different agent, does not exist, or carried
+// an invalid status.
 func (s *Store) SaveResult(result protocol.TaskResult) (bool, error) {
+	if !isTerminalTaskState(result.Status) {
+		return false, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -753,7 +918,7 @@ func (s *Store) SaveResult(result protocol.TaskResult) (bool, error) {
 			stderr = excluded.stderr,
 			duration_ms = excluded.duration_ms,
 			completed_at = excluded.completed_at
-	`, result.TaskID, result.AgentID, result.Status, result.ExitCode, result.Stdout, result.Stderr, result.DurationMS, result.CompletedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+	`, result.TaskID, result.AgentID, result.Status, result.ExitCode, result.Stdout, result.Stderr, result.DurationMS, formatTime(result.CompletedAt)); err != nil {
 		return false, err
 	}
 
@@ -810,7 +975,7 @@ func (s *Store) SaveAgentMetrics(metrics protocol.MetricsReport) error {
 	if _, err := s.db.Exec(`
 		INSERT INTO agent_metrics(agent_id, timestamp, uptime_secs, cpu_count, goroutines, process_memory_bytes, root_disk_total_bytes, root_disk_free_bytes)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-	`, metrics.AgentID, metrics.Timestamp.UTC().Format(time.RFC3339Nano), metrics.UptimeSecs, metrics.CPUCount, metrics.Goroutines, metrics.ProcessMemoryBytes, metrics.RootDiskTotalBytes, metrics.RootDiskFreeBytes); err != nil {
+	`, metrics.AgentID, formatTime(metrics.Timestamp), metrics.UptimeSecs, metrics.CPUCount, metrics.Goroutines, metrics.ProcessMemoryBytes, metrics.RootDiskTotalBytes, metrics.RootDiskFreeBytes); err != nil {
 		return err
 	}
 	return s.pruneAgentMetrics(metrics.AgentID)
@@ -819,13 +984,13 @@ func (s *Store) SaveAgentMetrics(metrics protocol.MetricsReport) error {
 func (s *Store) pruneAgentMetrics(agentID string) error {
 	_, err := s.db.Exec(`
 		DELETE FROM agent_metrics
-		WHERE agent_id = ?
-		AND id NOT IN (
-			SELECT id FROM agent_metrics WHERE agent_id = ?
+		WHERE id IN (
+			SELECT id FROM agent_metrics
+			WHERE agent_id = ?
 			ORDER BY timestamp DESC, id DESC
-			LIMIT ?
+			LIMIT -1 OFFSET ?
 		)
-	`, agentID, agentID, maxAgentMetricsHistory)
+	`, agentID, maxAgentMetricsHistory)
 	return err
 }
 
@@ -902,7 +1067,7 @@ func (s *Store) UpsertTransferAudit(audit TransferAudit) error {
 			checksum_verified = excluded.checksum_verified,
 			created_at = excluded.created_at,
 			completed_at = excluded.completed_at
-	`, audit.TransferID, audit.AgentID, audit.Direction, audit.LocalPath, audit.RemotePath, audit.Status, audit.Message, audit.Size, audit.BytesTransferred, audit.ChecksumSHA256, boolToInt(audit.ChecksumVerified), audit.CreatedAt.UTC().Format(time.RFC3339Nano), formatNullTime(audit.CompletedAt))
+	`, audit.TransferID, audit.AgentID, audit.Direction, audit.LocalPath, audit.RemotePath, audit.Status, audit.Message, audit.Size, audit.BytesTransferred, audit.ChecksumSHA256, boolToInt(audit.ChecksumVerified), formatTime(audit.CreatedAt), formatNullTime(audit.CompletedAt))
 	return err
 }
 
@@ -979,7 +1144,7 @@ func (s *Store) CreateOrUpdateGroup(group Group) error {
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description
-	`, group.ID, group.Name, group.Description, group.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+	`, group.ID, group.Name, group.Description, formatTime(group.CreatedAt)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM group_members WHERE group_id = ?`, group.ID); err != nil {
@@ -1049,6 +1214,20 @@ func (s *Store) Group(groupID string) (Group, bool, error) {
 	return group, true, rows.Err()
 }
 
+// DeleteGroup removes a group (and its cascaded group_members rows). It reports
+// whether a group with groupID existed.
+func (s *Store) DeleteGroup(groupID string) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM groups WHERE id = ?`, groupID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Store) ResolveGroupAgentIDs(groupIDs []string) ([]string, error) {
 	if len(groupIDs) == 0 {
 		return nil, nil
@@ -1083,7 +1262,13 @@ func (s *Store) ResolveGroupAgentIDs(groupIDs []string) ([]string, error) {
 }
 
 func (s *Store) CancelTask(taskID string) (protocol.Task, string, bool, error) {
-	task, state, ok, err := s.taskRow(taskID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return protocol.Task{}, "", false, err
+	}
+	defer tx.Rollback()
+
+	task, state, ok, err := taskRowFrom(tx, taskID)
 	if err != nil || !ok {
 		return protocol.Task{}, "", ok, err
 	}
@@ -1092,15 +1277,19 @@ func (s *Store) CancelTask(taskID string) (protocol.Task, string, bool, error) {
 	case "success", "failed", "timeout", "canceled":
 		return task, state, true, nil
 	case "queued":
-		now := time.Now().UTC()
-		tx, err := s.db.Begin()
+		res, err := tx.Exec(`UPDATE tasks SET state = 'canceled' WHERE id = ? AND state = 'queued'`, taskID)
 		if err != nil {
 			return protocol.Task{}, "", false, err
 		}
-		defer tx.Rollback()
-
-		if _, err := tx.Exec(`UPDATE tasks SET state = 'canceled' WHERE id = ?`, taskID); err != nil {
+		n, err := res.RowsAffected()
+		if err != nil {
 			return protocol.Task{}, "", false, err
+		}
+		if n == 0 {
+			// Concurrent state change (e.g. dispatched or finalized). Report
+			// the real current state instead of overwriting it.
+			task, state, ok, err = taskRowFrom(tx, taskID)
+			return task, state, ok, err
 		}
 		if _, err := tx.Exec(`
 			INSERT INTO task_results(task_id, agent_id, status, exit_code, stdout, stderr, duration_ms, completed_at)
@@ -1109,7 +1298,7 @@ func (s *Store) CancelTask(taskID string) (protocol.Task, string, bool, error) {
 				status = excluded.status,
 				stderr = excluded.stderr,
 				completed_at = excluded.completed_at
-		`, taskID, task.AgentID, now.Format(time.RFC3339Nano)); err != nil {
+		`, taskID, task.AgentID, formatTime(time.Now())); err != nil {
 			return protocol.Task{}, "", false, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -1117,13 +1306,32 @@ func (s *Store) CancelTask(taskID string) (protocol.Task, string, bool, error) {
 		}
 		return task, "canceled", true, nil
 	default:
-		_, err := s.db.Exec(`UPDATE tasks SET state = 'cancel_requested' WHERE id = ?`, taskID)
-		return task, "cancel_requested", true, err
+		res, err := tx.Exec(
+			`UPDATE tasks SET state = 'cancel_requested' WHERE id = ? AND state IN ('dispatched', 'cancel_requested')`,
+			taskID,
+		)
+		if err != nil {
+			return protocol.Task{}, "", false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return protocol.Task{}, "", false, err
+		}
+		if n == 0 {
+			task, state, ok, err = taskRowFrom(tx, taskID)
+			return task, state, ok, err
+		}
+		if err := tx.Commit(); err != nil {
+			return protocol.Task{}, "", false, err
+		}
+		return task, "cancel_requested", true, nil
 	}
 }
 
-func (s *Store) taskRow(taskID string) (protocol.Task, string, bool, error) {
-	row := s.db.QueryRow(`
+func taskRowFrom(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, taskID string) (protocol.Task, string, bool, error) {
+	row := q.QueryRow(`
 		SELECT id, agent_id, type, command, timeout_secs, priority, created_at, state
 		FROM tasks
 		WHERE id = ?
@@ -1194,16 +1402,32 @@ func scanTaskStatus(scanner interface {
 	return item, nil
 }
 
+// matchAgentTags reports whether agentTags satisfies every filter in
+// filterTags (AND semantics). Each filter uses the same k / k=v rules as
+// `coc2 agents list --filter`: a bare key k matches either exact "k" or any
+// "k=..." tag, while "k=v" requires exact equality.
 func matchAgentTags(agentTags, filterTags []string) bool {
-	if len(filterTags) == 0 {
-		return true
-	}
-	for _, tag := range agentTags {
-		if slices.Contains(filterTags, tag) {
-			return true
+	for _, f := range filterTags {
+		key, want, hasWant := strings.Cut(f, "=")
+		matched := false
+		for _, tag := range agentTags {
+			if !hasWant {
+				if tag == key || strings.HasPrefix(tag, key+"=") {
+					matched = true
+					break
+				}
+				continue
+			}
+			if tag == key+"="+want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func ensureParentDir(path string) error {
@@ -1225,6 +1449,16 @@ func decodeTags(raw string) []string {
 	return tags
 }
 
+// sqliteTimeFormat is fixed-width (30 bytes) UTC RFC3339 with all 9 fractional
+// digits preserved. Go's time.RFC3339Nano strips trailing fractional zeros,
+// which breaks SQLite string comparison within the same second because ASCII
+// 'Z' (90) sorts after '.' (46) and '0'..'9' (48..57).
+const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(sqliteTimeFormat)
+}
+
 func parseNullTime(raw string) time.Time {
 	if raw == "" {
 		return time.Time{}
@@ -1240,7 +1474,7 @@ func formatNullTime(t time.Time) any {
 	if t.IsZero() {
 		return nil
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return formatTime(t)
 }
 
 func boolToInt(v bool) int {

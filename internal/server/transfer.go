@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -96,6 +98,9 @@ func (s *Service) startUpload(agentID, localPath, remotePath string, chunkSize i
 	if chunkSize <= 0 {
 		chunkSize = 256 * 1024
 	}
+	if chunkSize > common.MaxTransferChunkSize {
+		return TransferStatus{}, fmt.Errorf("chunk_size must be <= %d", common.MaxTransferChunkSize)
+	}
 
 	info, err := os.Stat(localPath)
 	if err != nil {
@@ -106,17 +111,19 @@ func (s *Service) startUpload(agentID, localPath, remotePath string, chunkSize i
 	}
 
 	state := &transferState{
-		ID:         common.NewID(),
-		AgentID:    agentID,
-		Direction:  "upload",
-		LocalPath:  localPath,
-		RemotePath: remotePath,
-		Status:     "queued",
-		Size:       info.Size(),
-		ChunkSize:  chunkSize,
-		CreatedAt:  time.Now().UTC(),
-		resumeCh:   make(chan int64, 1),
-		cancelCh:   make(chan struct{}),
+		TransferStatus: TransferStatus{
+			ID:         common.NewID(),
+			AgentID:    agentID,
+			Direction:  "upload",
+			LocalPath:  localPath,
+			RemotePath: remotePath,
+			Status:     "queued",
+			Size:       info.Size(),
+			ChunkSize:  chunkSize,
+			CreatedAt:  time.Now().UTC(),
+		},
+		resumeCh: make(chan int64, 1),
+		cancelCh: make(chan struct{}),
 	}
 	s.putTransfer(state)
 	s.persistTransfer(state)
@@ -133,6 +140,13 @@ func (s *Service) startDownload(agentID, remotePath, localPath string, chunkSize
 	if chunkSize <= 0 {
 		chunkSize = 256 * 1024
 	}
+	if chunkSize > common.MaxTransferChunkSize {
+		return TransferStatus{}, fmt.Errorf("chunk_size must be <= %d", common.MaxTransferChunkSize)
+	}
+	cleanLocal := filepath.Clean(localPath)
+	if s.hasActiveDownloadForPath(cleanLocal) {
+		return TransferStatus{}, errors.New("another download is already writing to this local_path")
+	}
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return TransferStatus{}, err
 	}
@@ -144,17 +158,19 @@ func (s *Service) startDownload(agentID, remotePath, localPath string, chunkSize
 	}
 
 	state := &transferState{
-		ID:               common.NewID(),
-		AgentID:          agentID,
-		Direction:        "download",
-		LocalPath:        localPath,
-		RemotePath:       remotePath,
-		Status:           "requested",
-		ChunkSize:        chunkSize,
-		BytesTransferred: offset,
-		CreatedAt:        time.Now().UTC(),
-		tempPath:         tempPath,
-		cancelCh:         make(chan struct{}),
+		TransferStatus: TransferStatus{
+			ID:               common.NewID(),
+			AgentID:          agentID,
+			Direction:        "download",
+			LocalPath:        localPath,
+			RemotePath:       remotePath,
+			Status:           "requested",
+			ChunkSize:        chunkSize,
+			BytesTransferred: offset,
+			CreatedAt:        time.Now().UTC(),
+		},
+		tempPath: tempPath,
+		cancelCh: make(chan struct{}),
 	}
 	s.putTransfer(state)
 	s.persistTransfer(state)
@@ -177,6 +193,17 @@ func (s *Service) startDownload(agentID, remotePath, localPath string, chunkSize
 	return state.snapshot(), nil
 }
 
+func (s *Service) hasActiveDownloadForPath(cleanLocalPath string) bool {
+	s.transferMu.RLock()
+	defer s.transferMu.RUnlock()
+	for _, st := range s.transfers {
+		if st.Direction == "download" && filepath.Clean(st.LocalPath) == cleanLocalPath {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) runUpload(client *agentConn, state *transferState) {
 	file, err := os.Open(state.LocalPath)
 	if err != nil {
@@ -185,10 +212,15 @@ func (s *Service) runUpload(client *agentConn, state *transferState) {
 	}
 	defer file.Close()
 
-	checksum, err := common.FileSHA256(state.LocalPath)
+	checksum, err := common.ReaderSHA256(file)
 	if err != nil {
 		s.finishTransferWithError(state, err)
 		return
+	}
+	if info, statErr := file.Stat(); statErr == nil {
+		state.mu.Lock()
+		state.Size = info.Size()
+		state.mu.Unlock()
 	}
 
 	// Prologue under state.mu: check cancellation and enqueue file_transfer_start
@@ -254,6 +286,21 @@ func (s *Service) runUpload(client *agentConn, state *transferState) {
 
 	buf := make([]byte, state.ChunkSize)
 	seq := int(offset / int64(state.ChunkSize))
+
+	// Cancel blocked chunk sends promptly when the operator cancels this
+	// upload so a stalled agent link cannot pin the upload pump goroutine.
+	uploadCtx, uploadCancel := context.WithCancel(context.Background())
+	defer uploadCancel()
+	if state.cancelCh != nil {
+		go func() {
+			select {
+			case <-state.cancelCh:
+				uploadCancel()
+			case <-uploadCtx.Done():
+			}
+		}()
+	}
+
 	for {
 		select {
 		case <-state.cancelCh:
@@ -266,14 +313,17 @@ func (s *Service) runUpload(client *agentConn, state *transferState) {
 			return
 		default:
 		}
-		n, readErr := file.Read(buf)
+		n, readErr := io.ReadFull(file, buf)
 		if n > 0 {
 			chunk := protocol.FileTransferChunk{
 				TransferID: state.ID,
 				Seq:        seq,
 				Data:       buf[:n],
 			}
-			if err := client.sendMessage(protocol.TypeFileTransferChunk, chunk); err != nil {
+			if err := client.sendMessageContext(uploadCtx, protocol.TypeFileTransferChunk, chunk); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				s.finishTransferWithError(state, err)
 				return
 			}
@@ -286,12 +336,8 @@ func (s *Service) runUpload(client *agentConn, state *transferState) {
 			seq++
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				break
-			}
-			if errors.Is(readErr, os.ErrClosed) {
-				s.finishTransferWithError(state, readErr)
-				return
 			}
 			s.finishTransferWithError(state, readErr)
 			return
@@ -299,9 +345,13 @@ func (s *Service) runUpload(client *agentConn, state *transferState) {
 	}
 
 	state.mu.Lock()
+	if state.Status == "cancel_requested" || isTerminalTransferStatus(state.Status) {
+		state.mu.Unlock()
+		return
+	}
 	state.Status = "waiting_remote"
+	s.persistTransferLocked(state)
 	state.mu.Unlock()
-	s.persistTransfer(state)
 
 	if err := client.sendMessage(protocol.TypeFileTransferDone, protocol.FileTransferDone{
 		TransferID:     state.ID,
@@ -333,9 +383,9 @@ func (s *Service) waitUploadResume(state *transferState) (int64, error) {
 	}
 }
 
-func (s *Service) handleTransferStart(msg protocol.FileTransferStart) {
+func (s *Service) handleTransferStart(agentID string, msg protocol.FileTransferStart) {
 	state, ok := s.getTransfer(msg.TransferID)
-	if !ok || state.Direction != "download" {
+	if !ok || state.Direction != "download" || state.AgentID != agentID {
 		return
 	}
 
@@ -350,6 +400,10 @@ func (s *Service) handleTransferStart(msg protocol.FileTransferStart) {
 			chunkSize = 256 * 1024
 		}
 		offset := state.BytesTransferred
+		if msg.Size > 0 && offset > msg.Size {
+			offset = 0
+			state.BytesTransferred = 0
+		}
 		file, err := common.OpenPartialFile(state.tempPath, offset)
 		if err != nil {
 			fail = err
@@ -378,9 +432,9 @@ func (s *Service) handleTransferStart(msg protocol.FileTransferStart) {
 	}
 }
 
-func (s *Service) handleTransferResume(msg protocol.FileTransferResume) {
+func (s *Service) handleTransferResume(agentID string, msg protocol.FileTransferResume) {
 	state, ok := s.getTransfer(msg.TransferID)
-	if !ok || state.Direction != "upload" {
+	if !ok || state.Direction != "upload" || state.AgentID != agentID {
 		return
 	}
 
@@ -394,15 +448,19 @@ func (s *Service) handleTransferResume(msg protocol.FileTransferResume) {
 	state.mu.Unlock()
 }
 
-func (s *Service) handleTransferChunk(msg protocol.FileTransferChunk) {
+func (s *Service) handleTransferChunk(agentID string, msg protocol.FileTransferChunk) {
 	state, ok := s.getTransfer(msg.TransferID)
-	if !ok || state.Direction != "download" {
+	if !ok || state.Direction != "download" || state.AgentID != agentID {
 		return
 	}
 
 	data := msg.Data
 
 	state.mu.Lock()
+	if isTerminalTransferStatus(state.Status) {
+		state.mu.Unlock()
+		return
+	}
 	if state.file == nil {
 		state.mu.Unlock()
 		s.finishTransferWithError(state, errors.New("download file not initialized"))
@@ -424,11 +482,11 @@ func (s *Service) handleTransferChunk(msg protocol.FileTransferChunk) {
 }
 
 // handleTransferDone applies an agent's transfer confirmation. It reports
-// whether the transfer was still live, so the caller can audit a confirmation
-// that matched nothing.
-func (s *Service) handleTransferDone(msg protocol.FileTransferDone) bool {
+// whether the transfer was still live and owned by agentID, so the caller can
+// audit a confirmation that matched nothing or belonged to another agent.
+func (s *Service) handleTransferDone(agentID string, msg protocol.FileTransferDone) bool {
 	state, ok := s.getTransfer(msg.TransferID)
-	if !ok {
+	if !ok || state.AgentID != agentID {
 		return false
 	}
 
@@ -447,7 +505,12 @@ func (s *Service) handleTransferDone(msg protocol.FileTransferDone) bool {
 	}
 	state.Status = msg.Status
 	state.Message = msg.Message
-	state.Size = msg.Size
+	if msg.Status == "success" || state.Size == 0 {
+		state.Size = msg.Size
+	}
+	if msg.Size > state.BytesTransferred {
+		state.BytesTransferred = msg.Size
+	}
 	state.ChecksumSHA256 = msg.ChecksumSHA256
 	state.ChecksumVerified = msg.Status == "success"
 	state.CompletedAt = msg.CompletedAt
@@ -463,11 +526,18 @@ func (s *Service) handleTransferDone(msg protocol.FileTransferDone) bool {
 
 // finalizeDownloadFailed records a failed download while the state lock is
 // held, then cleans up, persists, emits the audit hook and removes the
-// transfer.
-func (s *Service) finalizeDownloadFailed(state *transferState, status, message string, removeLocal bool) {
+// transfer. When removeTemp is true, the corrupted .part file is removed;
+// state.LocalPath is never touched on failure so any pre-existing target file
+// stays intact.
+func (s *Service) finalizeDownloadFailed(state *transferState, status, message string, removeTemp bool) {
 	state.Status = status
 	state.Message = message
-	s.cleanupTransferFilesLocked(state, removeLocal)
+	s.cleanupTransferFilesLocked(state, false)
+	if removeTemp && state.tempPath != "" {
+		if err := os.Remove(state.tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("remove corrupt partial file", zap.String("transfer_id", state.ID), zap.String("path", state.tempPath), zap.Error(err))
+		}
+	}
 	snap := state.snapshotLocked()
 	s.persistTransferLocked(state)
 	state.mu.Unlock()
@@ -477,6 +547,10 @@ func (s *Service) finalizeDownloadFailed(state *transferState, status, message s
 
 func (s *Service) finishDownload(state *transferState, msg protocol.FileTransferDone) {
 	state.mu.Lock()
+	if isTerminalTransferStatus(state.Status) {
+		state.mu.Unlock()
+		return
+	}
 
 	if state.file != nil {
 		_ = state.file.Close()
@@ -488,7 +562,12 @@ func (s *Service) finishDownload(state *transferState, msg protocol.FileTransfer
 	if state.CompletedAt.IsZero() {
 		state.CompletedAt = time.Now().UTC()
 	}
-	state.Size = msg.Size
+	if msg.Status == "success" || state.Size == 0 {
+		state.Size = msg.Size
+	}
+	if msg.Size > state.BytesTransferred {
+		state.BytesTransferred = msg.Size
+	}
 	state.ChecksumSHA256 = msg.ChecksumSHA256
 
 	if msg.Status != "success" {
@@ -501,23 +580,23 @@ func (s *Service) finishDownload(state *transferState, msg protocol.FileTransfer
 			return
 		}
 	}
-	if err := os.Rename(state.tempPath, state.LocalPath); err != nil {
-		s.finalizeDownloadFailed(state, "failed", err.Error(), false)
-		return
-	}
-	checksum, err := common.FileSHA256(state.LocalPath)
+	// Verify integrity on the .part file BEFORE replacing LocalPath so a
+	// corrupted download never overwrites or destroys an existing target file.
+	checksum, err := common.FileSHA256(state.tempPath)
 	if err != nil {
-		s.finalizeDownloadFailed(state, "failed", err.Error(), true)
+		s.finalizeDownloadFailed(state, "failed", err.Error(), false)
 		return
 	}
 	state.ChecksumVerified = checksum == msg.ChecksumSHA256
 	if !state.ChecksumVerified {
-		state.Status = "failed"
-		state.Message = "checksum mismatch"
-		s.cleanupTransferFilesLocked(state, true)
-	} else {
-		state.Status = "success"
+		s.finalizeDownloadFailed(state, "failed", "checksum mismatch", true)
+		return
 	}
+	if err := os.Rename(state.tempPath, state.LocalPath); err != nil {
+		s.finalizeDownloadFailed(state, "failed", err.Error(), false)
+		return
+	}
+	state.Status = "success"
 	snap := state.snapshotLocked()
 	s.persistTransferLocked(state)
 	state.mu.Unlock()

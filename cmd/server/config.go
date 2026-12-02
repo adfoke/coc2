@@ -28,10 +28,15 @@ func defaultServerConfig() server.Config {
 }
 
 func loadServerConfig(args []string) (server.Config, error) {
+	cfg, _, err := loadServerConfigWithMeta(args, io.Discard)
+	return cfg, err
+}
+
+func loadServerConfigWithMeta(args []string, usageOut io.Writer) (server.Config, bool, error) {
 	cfg := defaultServerConfig()
 
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs.SetOutput(usageOut)
 
 	configPath := "config.yaml"
 	listen := cfg.ListenAddr
@@ -51,14 +56,16 @@ func loadServerConfig(args []string) (server.Config, error) {
 	pingPeriod := cfg.PingPeriod
 	logFile := cfg.LogFile
 	logLevel := cfg.LogLevel
+	auditRetentionDays := cfg.AuditRetentionDays
 	allowDevToken := cfg.AllowDevToken
+	showVersion := false
 
 	fs.StringVar(&configPath, "config", configPath, "server config yaml path")
 	fs.StringVar(&listen, "listen", listen, "agent plane listen address")
 	fs.StringVar(&operatorUDS, "operator-uds", operatorUDS, "operator plane unix socket path (empty disables, then -operator-listen is required)")
 	fs.StringVar(&operatorListen, "operator-listen", operatorListen, "also expose operator plane on TCP (token auth enforced)")
-	fs.StringVar(&token, "token", token, "shared agent token")
-	fs.StringVar(&apiToken, "api-token", apiToken, "operator plane token, defaults to -token")
+	fs.StringVar(&token, "token", token, "shared agent token (env COC2_TOKEN)")
+	fs.StringVar(&apiToken, "api-token", apiToken, "operator plane token, defaults to -token (env COC2_API_TOKEN)")
 	fs.StringVar(&dbPath, "db", dbPath, "sqlite db path")
 	fs.StringVar(&pluginDir, "plugins", pluginDir, "plugin directory")
 	fs.IntVar(&pluginsEnvelope, "plugins-envelope", pluginsEnvelope, "payload shape for executable plugins: 1 (raw payload) or 2 (event envelope with hint/ref); JavaScript plugins always get 2")
@@ -71,10 +78,15 @@ func loadServerConfig(args []string) (server.Config, error) {
 	fs.DurationVar(&pingPeriod, "ping-period", pingPeriod, "websocket ping interval")
 	fs.StringVar(&logFile, "log-file", logFile, "log to this file with size rotation (default: stderr)")
 	fs.StringVar(&logLevel, "log-level", logLevel, "debug|info|warn|error")
+	fs.IntVar(&auditRetentionDays, "audit-retention-days", auditRetentionDays, "days to retain oplog/transfer_audit/task history (0 = keep forever)")
 	fs.BoolVar(&allowDevToken, "allow-dev-token", allowDevToken, "start even with the built-in development token (unsafe; local throwaway runs only)")
+	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return server.Config{}, err
+		return server.Config{}, false, err
+	}
+	if showVersion {
+		return server.Config{}, true, nil
 	}
 
 	visited := make(map[string]bool)
@@ -83,7 +95,16 @@ func loadServerConfig(args []string) (server.Config, error) {
 	})
 
 	if err := mergeServerConfigFile(&cfg, configPath, visited["config"]); err != nil {
-		return server.Config{}, err
+		return server.Config{}, false, err
+	}
+
+	// Environment variables sit between config.yaml and explicit CLI flags so
+	// secrets do not have to appear in process argv (`ps aux`).
+	if envToken := os.Getenv("COC2_TOKEN"); envToken != "" {
+		cfg.AuthToken = envToken
+	}
+	if envAPIToken := os.Getenv("COC2_API_TOKEN"); envAPIToken != "" {
+		cfg.APIToken = envAPIToken
 	}
 
 	if visited["listen"] {
@@ -137,11 +158,14 @@ func loadServerConfig(args []string) (server.Config, error) {
 	if visited["log-level"] {
 		cfg.LogLevel = logLevel
 	}
+	if visited["audit-retention-days"] {
+		cfg.AuditRetentionDays = auditRetentionDays
+	}
 	if visited["allow-dev-token"] {
 		cfg.AllowDevToken = allowDevToken
 	}
 
-	return cfg, nil
+	return cfg, false, nil
 }
 
 // validateServerConfig rejects configurations that are unsafe to run, before
@@ -149,10 +173,19 @@ func loadServerConfig(args []string) (server.Config, error) {
 // stays a pure parse (tests can inspect defaults) and the refusal happens at
 // exactly one place: startup.
 func validateServerConfig(cfg server.Config, allowDevToken bool) error {
-	if cfg.AuthToken == server.DefaultAuthToken && !allowDevToken {
+	if allowDevToken {
+		return nil
+	}
+	if cfg.AuthToken == server.DefaultAuthToken {
 		return fmt.Errorf(
-			"refusing to start with the built-in development token %q: it is public knowledge, so the agent plane would be open to anyone. Set a real token (`openssl rand -hex 32`) via -token/api_token or config.yaml, or pass -allow-dev-token to override for a throwaway local run",
+			"refusing to start with the built-in development token %q: it is public knowledge, so the agent plane would be open to anyone. Set a real token (`openssl rand -hex 32`) via -token or config.yaml, or pass -allow-dev-token to override for a throwaway local run",
 			server.DefaultAuthToken)
+	}
+	operatorTCP := cfg.OperatorListen != "" || cfg.OperatorUDSPath == ""
+	if operatorTCP && (cfg.APIToken == server.DefaultAPIToken || cfg.APIToken == server.DefaultAuthToken) {
+		return fmt.Errorf(
+			"refusing to expose the operator plane over TCP with the built-in development api_token %q: replace api_token via -api-token or config.yaml (or remove it to inherit -token), or pass -allow-dev-token for a throwaway local run",
+			cfg.APIToken)
 	}
 	return nil
 }

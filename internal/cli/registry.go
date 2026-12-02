@@ -144,8 +144,9 @@ func (r *Registry) Run(args []string) int {
 func (r *Registry) RunWithIO(args []string, stdout, stderr io.Writer) int {
 	g := &Globals{Stdout: stdout, Stderr: stderr}
 
-	// Global flags are accepted at any position in argv.
-	cmdArgs, globalArgs := hoistGlobals(args)
+	// Global flags are accepted at any position in argv (except after `--` or
+	// as the value of a command flag such as `--cmd --pretty`).
+	cmdArgs, globalArgs := r.hoistGlobalsForRegistry(args)
 	if err := r.parseGlobals(g, globalArgs); err != nil {
 		EmitError(g.Stderr, err)
 		return ExitUsage
@@ -242,13 +243,26 @@ func (r *Registry) parseCommandFlags(cmd *Command, args []string) (*CmdFlags, er
 			return nil, fail("usage", fmt.Sprintf("command %q declares unknown flag type %q", cmd.Name, spec.Type), ExitUsage)
 		}
 	}
-	// Go's stdlib flag package stops at the first positional, so run Parse
-	// repeatedly to accept interspersed flags and positionals.
+	// Go's stdlib flag package stops at the first positional (or `--`), so
+	// run Parse repeatedly to accept interspersed flags and positionals while
+	// honoring `--` as end-of-flags.
 	var positional []string
 	rest := args
 	for {
+		if len(rest) > 0 && rest[0] == "--" {
+			positional = append(positional, rest[1:]...)
+			break
+		}
 		if err := fs.Parse(rest); err != nil {
 			return nil, fail("usage", err.Error(), ExitUsage)
+		}
+		// Check whether flag.FlagSet stopped because it consumed a `--`
+		// terminator: if the argument right before fs.Args() was `--`,
+		// everything after it is strictly positional.
+		consumed := len(rest) - len(fs.Args())
+		if consumed > 0 && rest[consumed-1] == "--" {
+			positional = append(positional, fs.Args()...)
+			break
 		}
 		rest = fs.Args()
 		if len(rest) == 0 {
@@ -368,12 +382,32 @@ func (r *Registry) commandNames() []string {
 	return names
 }
 
-// hoistGlobals pulls the five global flags (with their values) out of any
-// position in args, returning (remaining args, global flag args).
+// hoistGlobals pulls the global flags (with their values) out of any position
+// in args, stopping at `--`.
 func hoistGlobals(args []string) (rest []string, globals []string) {
+	return hoistGlobalsWithKnownValueFlags(args, nil)
+}
+
+func (r *Registry) hoistGlobalsForRegistry(args []string) (rest []string, globals []string) {
+	valueFlags := make(map[string]bool)
+	for _, c := range r.cmds {
+		for _, spec := range c.Flags {
+			if spec.Type != "bool" {
+				valueFlags[spec.Name] = true
+			}
+		}
+	}
+	return hoistGlobalsWithKnownValueFlags(args, valueFlags)
+}
+
+func hoistGlobalsWithKnownValueFlags(args []string, valueFlags map[string]bool) (rest []string, globals []string) {
 	i := 0
 	for i < len(args) {
 		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			key := strings.TrimLeft(a, "-")
 			hasVal := strings.Contains(key, "=")
@@ -387,6 +421,13 @@ func hoistGlobals(args []string) (rest []string, globals []string) {
 					globals = append(globals, args[i])
 				}
 				i++
+				continue
+			}
+			// Do not hoist a global flag name when it is actually the value of
+			// a command flag (e.g. `run --cmd --pretty`).
+			if !hasVal && valueFlags[key] && i+1 < len(args) {
+				rest = append(rest, a, args[i+1])
+				i += 2
 				continue
 			}
 		}

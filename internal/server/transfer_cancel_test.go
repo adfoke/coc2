@@ -118,7 +118,7 @@ func TestAgentCancelConfirmationFinalizesUpload(t *testing.T) {
 	state := newLiveTransfer(t, svc, "upload", "cancel_requested")
 	state.signalCancel()
 
-	svc.handleTransferDone(protocol.FileTransferDone{
+	svc.handleTransferDone(state.AgentID, protocol.FileTransferDone{
 		TransferID:  state.ID,
 		AgentID:     "agent-1",
 		Direction:   "upload",
@@ -152,7 +152,7 @@ func TestLateDoneAfterTerminalDoesNotOverwrite(t *testing.T) {
 	// when a success confirmation arrives late.
 	state := newLiveTransfer(t, svc, "upload", "canceled")
 
-	svc.handleTransferDone(protocol.FileTransferDone{
+	svc.handleTransferDone(state.AgentID, protocol.FileTransferDone{
 		TransferID: state.ID,
 		Status:     "success",
 		Size:       99,
@@ -184,7 +184,7 @@ func TestCanceledDownloadKeepsPartialAndFinalizes(t *testing.T) {
 		state.mu.Unlock()
 	}
 
-	svc.handleTransferDone(protocol.FileTransferDone{
+	svc.handleTransferDone(state.AgentID, protocol.FileTransferDone{
 		TransferID:  state.ID,
 		Direction:   "download",
 		Status:      "canceled",
@@ -269,7 +269,7 @@ func TestDownloadAckDoesNotResurrectCanceledTransfer(t *testing.T) {
 	svc.putTransfer(state)
 	svc.persistTransfer(state)
 
-	svc.handleTransferStart(protocol.FileTransferStart{
+	svc.handleTransferStart(state.AgentID, protocol.FileTransferStart{
 		TransferID: state.ID, Direction: "download", Size: 12, ChunkSize: 4,
 	})
 

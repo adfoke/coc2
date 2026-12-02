@@ -35,7 +35,7 @@ func TestHandleTransferChunkThrottlesAuditWrites(t *testing.T) {
 	svc.putTransfer(state)
 	svc.persistTransfer(state)
 
-	svc.handleTransferChunk(protocol.FileTransferChunk{
+	svc.handleTransferChunk(state.AgentID, protocol.FileTransferChunk{
 		TransferID: state.ID,
 		Seq:        0,
 		Data:       []byte("abc"),
@@ -56,7 +56,7 @@ func TestHandleTransferChunkThrottlesAuditWrites(t *testing.T) {
 	state.lastPersistedAt = time.Now().Add(-transferAuditMinInterval - time.Millisecond)
 	state.mu.Unlock()
 
-	svc.handleTransferChunk(protocol.FileTransferChunk{
+	svc.handleTransferChunk(state.AgentID, protocol.FileTransferChunk{
 		TransferID: state.ID,
 		Seq:        1,
 		Data:       []byte("def"),
@@ -84,7 +84,7 @@ func TestHandleTransferResume(t *testing.T) {
 	}
 	svc.putTransfer(state)
 
-	svc.handleTransferResume(protocol.FileTransferResume{TransferID: "tx-up", Offset: 1024})
+	svc.handleTransferResume(state.AgentID, protocol.FileTransferResume{TransferID: "tx-up", Offset: 1024})
 
 	select {
 	case off := <-state.resumeCh:
@@ -121,14 +121,14 @@ func TestHandleTransferStartDownloadResume(t *testing.T) {
 	}
 	svc.putTransfer(state)
 
-	svc.handleTransferStart(protocol.FileTransferStart{
+	svc.handleTransferStart(state.AgentID, protocol.FileTransferStart{
 		TransferID: "tx-resume",
 		Direction:  "download",
 		Size:       12,
 		ChunkSize:  4,
 	})
 
-	svc.handleTransferChunk(protocol.FileTransferChunk{
+	svc.handleTransferChunk(state.AgentID, protocol.FileTransferChunk{
 		TransferID: state.ID,
 		Seq:        2,
 		Data:       []byte("ijkl"),

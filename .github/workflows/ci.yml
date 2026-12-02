@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Lint and test
+        run: GOCACHE="" GOMODCACHE="" make check
+      - name: Race detector
+        run: GOCACHE="" GOMODCACHE="" make test-race
+      - name: Build binaries
+        run: GOCACHE="" GOMODCACHE="" make build

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -55,6 +56,59 @@ func poll[T any](g *Globals, path string, budget time.Duration, accept func(T) b
 			return last, fail("wait_timeout", fmt.Sprintf("still not terminal after %s: %s", budget, path), ExitFailure)
 		}
 		time.Sleep(delay)
+		if delay *= 2; delay > 2*time.Second {
+			delay = 2 * time.Second
+		}
+	}
+}
+
+// pollTasksSharedDeadline polls all accepted tasks in rounds under a single
+// wall-clock budget. It returns the last observed envelope for every task
+// (in input order) plus the IDs that were still non-terminal when the budget
+// elapsed.
+func pollTasksSharedDeadline(g *Globals, accepted []dispatchResponse, budget time.Duration) ([]taskEnvelope, []string, error) {
+	envs := make([]taskEnvelope, len(accepted))
+	done := make([]bool, len(accepted))
+	remaining := len(accepted)
+	if remaining == 0 {
+		return envs, nil, nil
+	}
+
+	deadline := time.Now().Add(budget)
+	delay := 500 * time.Millisecond
+	for {
+		for i, t := range accepted {
+			if done[i] {
+				continue
+			}
+			var env taskEnvelope
+			if err := g.Client.Get("/api/v1/tasks/"+url.PathEscape(t.TaskID), &env); err != nil {
+				return envs, nil, err
+			}
+			envs[i] = env
+			if taskTerminal(env.State) {
+				done[i] = true
+				remaining--
+			}
+		}
+		if remaining == 0 {
+			return envs, nil, nil
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			var timedOut []string
+			for i, t := range accepted {
+				if !done[i] {
+					timedOut = append(timedOut, t.TaskID)
+				}
+			}
+			return envs, timedOut, nil
+		}
+		sleep := delay
+		if sleep > left {
+			sleep = left
+		}
+		time.Sleep(sleep)
 		if delay *= 2; delay > 2*time.Second {
 			delay = 2 * time.Second
 		}
@@ -116,7 +170,7 @@ func addWriteCommands(r *Registry) {
 			{Name: "cmd", Type: "string", Desc: "shell command to run (required)"},
 			{Name: "agents", Type: "stringlist", Desc: "target agent ids (comma separated, flag repeatable)"},
 			{Name: "group", Type: "stringlist", Desc: "target group ids"},
-			{Name: "tag", Type: "stringlist", Desc: "target tags (k or k=v)"},
+			{Name: "tag", Type: "stringlist", Desc: "target tags (k or k=v; multiple tags are ANDed)"},
 			{Name: "exec-timeout", Type: "int", Default: "60", Desc: "execution timeout in SECONDS per agent (distinct from global -timeout, which is the HTTP request duration)"},
 			{Name: "priority", Type: "int", Default: "0", Desc: "dispatch priority; higher runs first when an agent has queued work"},
 			{Name: "spread", Type: "duration", Default: "0s", Desc: "randomize dispatch times across targets within this window, so a batch does not hit every agent in the same second; a fan-out defaults to 8s, pass 0s to send immediately"},
@@ -224,13 +278,20 @@ func addWriteCommands(r *Registry) {
 					"deny_reason": t.DenyReason,
 				})
 			}
-			allOK := len(denied) == 0
-			for _, t := range accepted {
-				env, err := poll[taskEnvelope](g, "/api/v1/tasks/"+url.PathEscape(t.TaskID), cf.Duration("wait-timeout"),
-					func(e taskEnvelope) bool { return taskTerminal(e.State) })
-				if err != nil {
-					return err
-				}
+
+			// Poll every accepted task under one shared deadline so N targets
+			// cannot stretch --wait-timeout to N * wait-timeout, and so a
+			// single slow host never discards the results of hosts that
+			// already finished.
+			budget := cf.Duration("wait-timeout")
+			envs, timedOutIDs, err := pollTasksSharedDeadline(g, accepted, budget)
+			if err != nil {
+				return err
+			}
+
+			allOK := len(denied) == 0 && len(timedOutIDs) == 0
+			for i, t := range accepted {
+				env := envs[i]
 				row := map[string]any{"task_id": t.TaskID, "agent_id": t.AgentID, "state": env.State}
 				if env.Result != nil {
 					for _, k := range []string{"exit_code", "stdout", "stderr", "duration_ms"} {
@@ -246,6 +307,9 @@ func addWriteCommands(r *Registry) {
 			}
 			if err := Emit(g.Stdout, map[string]any{"all_ok": allOK, "results": results}, g.Pretty); err != nil {
 				return err
+			}
+			if len(timedOutIDs) > 0 {
+				return fail("wait_timeout", fmt.Sprintf("still not terminal after %s: %s", budget, strings.Join(timedOutIDs, ",")), ExitFailure)
 			}
 			if len(denied) > 0 {
 				return deniedError(denied)
@@ -370,6 +434,22 @@ func addWriteCommands(r *Registry) {
 			}
 		}
 		return out
+	})
+
+	r.Add(&Command{
+		Name:    "groups delete",
+		Summary: "Delete a group by id",
+		Params:  []string{"group_id"},
+		Run: func(g *Globals, cf *CmdFlags) error {
+			if err := mustArgs(cf, 1, "groups delete <group_id>"); err != nil {
+				return err
+			}
+			var out map[string]any
+			if err := g.Client.Do(http.MethodDelete, "/api/v1/groups/"+url.PathEscape(cf.Args()[0]), nil, &out); err != nil {
+				return err
+			}
+			return Emit(g.Stdout, out, g.Pretty)
+		},
 	})
 
 	transferFlags := []FlagSpec{

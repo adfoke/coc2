@@ -9,6 +9,8 @@ export GOMODCACHE ?= $(CURDIR)/.gomodcache_local
 
 GO        := go
 GOFMT     := gofmt
+VERSION   ?=
+LDFLAGS   := $(if $(VERSION),-ldflags "-X coc2/internal/common.Version=$(VERSION)",)
 # go 源码所在目录（gofmt 递归遍历）
 GO_DIRS   := cmd internal
 # 非生成码的 go 文件：internal/protocol/pb 是 protoc 产物，不本地改写
@@ -21,9 +23,9 @@ all: build ## 默认目标，等同 build
 
 build: ## 编译三个二进制到 ./bin（server / agent / coc2）
 	mkdir -p bin
-	$(GO) build -o ./bin/server ./cmd/server
-	$(GO) build -o ./bin/agent ./cmd/agent
-	$(GO) build -o ./bin/coc2 ./cmd/cli
+	$(GO) build $(LDFLAGS) -o ./bin/server ./cmd/server
+	$(GO) build $(LDFLAGS) -o ./bin/agent ./cmd/agent
+	$(GO) build $(LDFLAGS) -o ./bin/coc2 ./cmd/cli
 
 test: ## go test ./...
 	$(GO) test ./...

@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -9,17 +12,27 @@ import (
 
 	"go.uber.org/zap"
 
+	"coc2/internal/common"
 	"coc2/internal/logging"
 	"coc2/internal/server"
 )
 
 func main() {
-	cfg, err := loadServerConfig(os.Args[1:])
+	cfg, showVersion, err := loadServerConfigWithMeta(os.Args[1:], os.Stderr)
 	if err != nil {
-		panic(err)
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "server config error: %v\n", err)
+		os.Exit(1)
+	}
+	if showVersion {
+		fmt.Println(common.Version)
+		return
 	}
 	if err := validateServerConfig(cfg, cfg.AllowDevToken); err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "server startup refused: %v\n", err)
+		os.Exit(1)
 	}
 
 	logger, closeLogs, err := logging.New(logging.Options{
@@ -31,7 +44,8 @@ func main() {
 		Compress:   cfg.LogCompress,
 	})
 	if err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "init logging: %v\n", err)
+		os.Exit(1)
 	}
 	// Flush before the file closes (defers run LIFO).
 	defer closeLogs()
@@ -39,7 +53,8 @@ func main() {
 
 	svc, err := server.New(cfg, logger)
 	if err != nil {
-		logger.Fatal("create server", zap.Error(err))
+		logger.Error("create server", zap.Error(err))
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -59,7 +74,8 @@ func main() {
 		}
 	case err := <-errCh:
 		if err != nil {
-			logger.Fatal("run server", zap.Error(err))
+			logger.Error("run server", zap.Error(err))
+			os.Exit(1)
 		}
 	}
 }

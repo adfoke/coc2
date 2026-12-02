@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Calcium-Ion/moejs"
@@ -71,8 +72,9 @@ type jsPlugin struct {
 	// broken is set once a runtime could not be created or the module could
 	// not be loaded. The plugin is then skipped instead of retried on every
 	// event: a module whose top level throws would otherwise log per hook,
-	// for every agent, forever.
-	broken error
+	// for every agent, forever. Stored atomically because Has/run read it
+	// concurrently with acquire -> markBroken.
+	broken atomic.Pointer[error]
 }
 
 // newJSPlugin compiles one plugin source. A compile error is the caller's cue
@@ -131,8 +133,15 @@ func (p *jsPlugin) Info() Plugin {
 	return Plugin{Name: p.name, Path: p.path, Kind: PluginKindJS, Hooks: hooks}
 }
 
+func (p *jsPlugin) isBroken() error {
+	if ep := p.broken.Load(); ep != nil {
+		return *ep
+	}
+	return nil
+}
+
 func (p *jsPlugin) Has(hook string) bool {
-	if p.broken != nil {
+	if p.isBroken() != nil {
 		return false
 	}
 	_, ok := p.hooks[hook]
@@ -201,8 +210,8 @@ func (p *jsPlugin) Run(ctx context.Context, hook string, body []byte, out any) e
 // rather than trust it. Creating a fresh one costs microseconds; carrying a
 // poisoned one across events costs correctness.
 func (p *jsPlugin) run(ctx context.Context, hook string, body []byte, out any) error {
-	if p.broken != nil {
-		return p.broken
+	if err := p.isBroken(); err != nil {
+		return err
 	}
 	h, ok := p.hooks[hook]
 	if !ok {
@@ -380,10 +389,12 @@ func (p *jsPlugin) release(rt *moejs.Runtime, reusable bool) {
 }
 
 func (p *jsPlugin) markBroken(err error) {
-	if p.broken != nil {
+	if err == nil {
 		return
 	}
-	p.broken = err
+	if !p.broken.CompareAndSwap(nil, &err) {
+		return
+	}
 	p.logger.Error("plugin disabled",
 		zap.String("plugin", p.name),
 		zap.Error(err),
@@ -440,8 +451,8 @@ func (p *jsPlugin) consoleFunc(level string) func(*moejs.Realm, moejs.Value, []m
 			parts = append(parts, s.GoString())
 		}
 		message := strings.Join(parts, " ")
-		if len(message) > maxPluginConsoleBytes {
-			message = message[:maxPluginConsoleBytes] + " [console output truncated]"
+		if cut, truncated := truncateBytes(message, maxPluginConsoleBytes); truncated {
+			message = cut + " [console output truncated]"
 		}
 		p.logger.Debug("plugin console",
 			zap.String("plugin", p.name),

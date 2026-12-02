@@ -486,7 +486,7 @@ func TestHandleTransferChunkFailurePersistsAndClearsTransfer(t *testing.T) {
 		CreatedAt:  time.Now().UTC(),
 	}
 	svc.putTransfer(state)
-	svc.handleTransferChunk(protocol.FileTransferChunk{
+	svc.handleTransferChunk(state.AgentID, protocol.FileTransferChunk{
 		TransferID: state.ID,
 		Data:       []byte("oops"),
 	})

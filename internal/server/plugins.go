@@ -297,6 +297,11 @@ type PluginDecision struct {
 	Decision string
 	Plugin   string
 	Reason   string
+	// Failures collects every non-allow fail-open outcome (error, timeout, or
+	// malformed decision) encountered while evaluating the plugin chain, so
+	// subsequent plugins cannot silently erase an earlier plugin's fault from
+	// the audit trail.
+	Failures []PluginDecision
 }
 
 const (
@@ -366,7 +371,7 @@ func (pm *PluginManager) Decide(ctx context.Context, hook string, payload any, b
 	budgetTimer := time.NewTimer(budget)
 	defer budgetTimer.Stop()
 
-	last := allow
+	var failures []PluginDecision
 	for _, r := range targets {
 		pm.events.allow(eventID, r.Info().Name)
 
@@ -376,9 +381,15 @@ func (pm *PluginManager) Decide(ctx context.Context, hook string, payload any, b
 		select {
 		case pm.sem <- struct{}{}:
 		case <-ctx.Done():
-			return PluginDecision{Allowed: true, Decision: decisionTimeout, Plugin: r.Info().Name, Reason: ctx.Err().Error()}
+			f := PluginDecision{Allowed: true, Decision: decisionTimeout, Plugin: r.Info().Name, Reason: ctx.Err().Error()}
+			failures = append(failures, f)
+			f.Failures = failures
+			return f
 		case <-budgetTimer.C:
-			return PluginDecision{Allowed: true, Decision: decisionTimeout, Plugin: r.Info().Name, Reason: "no plugin slot within the decision budget"}
+			f := PluginDecision{Allowed: true, Decision: decisionTimeout, Plugin: r.Info().Name, Reason: "no plugin slot within the decision budget"}
+			failures = append(failures, f)
+			f.Failures = failures
+			return f
 		}
 
 		out := struct {
@@ -397,37 +408,55 @@ func (pm *PluginManager) Decide(ctx context.Context, hook string, payload any, b
 			// that ran out of time is a different operational problem from one
 			// that threw.
 			//
-			// No warn here: the runner already logged the hook's failure with
-			// its stack. Two lines for one event is how a log stops being read.
-			// What only this branch knows — "and the task went through anyway"
-			// — is what the audit row records.
-			last = PluginDecision{Allowed: true, Plugin: r.Info().Name, Reason: err.Error()}
+			// Continue to the remaining policy plugins when budget remains: a
+			// broken plugin earlier in directory order must never bypass a
+			// security blocklist plugin behind it.
+			f := PluginDecision{Allowed: true, Plugin: r.Info().Name, Reason: err.Error()}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				last.Decision = decisionTimeout
-			} else {
-				last.Decision = decisionMalformed
+				f.Decision = decisionTimeout
+				failures = append(failures, f)
+				f.Failures = failures
+				return f
 			}
-			return last
+			f.Decision = decisionMalformed
+			failures = append(failures, f)
+			continue
 		}
 
 		switch strings.ToLower(strings.TrimSpace(out.Decision)) {
 		case "", decisionAllow:
-			last = PluginDecision{Allowed: true, Decision: decisionAllow, Plugin: r.Info().Name}
 		case decisionDeny:
-			return PluginDecision{Allowed: false, Decision: decisionDeny, Plugin: r.Info().Name, Reason: out.Reason}
+			return PluginDecision{
+				Allowed:  false,
+				Decision: decisionDeny,
+				Plugin:   r.Info().Name,
+				Reason:   out.Reason,
+				Failures: failures,
+			}
 		default:
 			// An unknown decision is a bug in the plugin, not a veto. Treating
 			// it as deny would turn a typo into an outage; treating it as allow
-			// silently would hide the typo, so it is reported.
+			// silently would hide the typo, so it is reported and kept in
+			// Failures even if a later plugin allows.
 			pm.logger.Warn("plugin returned an unknown decision, allowing",
 				zap.String("plugin", r.Info().Name),
 				zap.String("hook", hook),
 				zap.String("decision", out.Decision),
 			)
-			last = PluginDecision{Allowed: true, Decision: decisionMalformed, Plugin: r.Info().Name, Reason: "unknown decision " + out.Decision}
+			failures = append(failures, PluginDecision{
+				Allowed:  true,
+				Decision: decisionMalformed,
+				Plugin:   r.Info().Name,
+				Reason:   "unknown decision " + out.Decision,
+			})
 		}
 	}
-	return last
+	if len(failures) > 0 {
+		last := failures[len(failures)-1]
+		last.Failures = failures
+		return last
+	}
+	return allow
 }
 
 // EventPayload resolves an event id for the operator plane, backing

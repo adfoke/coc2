@@ -6,9 +6,9 @@ import (
 )
 
 func NewID() string {
-	buf := make([]byte, 8)
+	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
-		return "fallback-id"
+		panic("crypto/rand failed: " + err.Error())
 	}
 	return hex.EncodeToString(buf)
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"coc2/internal/agent"
+	"coc2/internal/common"
 	"coc2/internal/logging"
 )
 
@@ -19,8 +21,15 @@ func main() {
 	cfg := agent.Config{}
 	var tags string
 	var logOpts logging.Options
+	var showVersion bool
+
+	defaultToken := os.Getenv("COC2_TOKEN")
+	if defaultToken == "" {
+		defaultToken = "coc2-dev-token"
+	}
+
 	flag.StringVar(&cfg.ServerURL, "server", "ws://127.0.0.1:8080/ws/agent", "server websocket url")
-	flag.StringVar(&cfg.Token, "token", "coc2-dev-token", "shared agent token")
+	flag.StringVar(&cfg.Token, "token", defaultToken, "shared agent token (defaults to COC2_TOKEN env)")
 	flag.StringVar(&cfg.AgentID, "agent-id", "", "agent id")
 	flag.StringVar(&tags, "tags", "", "comma separated tags")
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat", 30*time.Second, "heartbeat interval")
@@ -35,15 +44,20 @@ func main() {
 	flag.IntVar(&logOpts.MaxBackups, "log-max-backups", logging.DefaultMaxBackups, "rotated log files to keep")
 	flag.IntVar(&logOpts.MaxAgeDays, "log-max-age-days", logging.DefaultMaxAgeDays, "days to keep rotated log files")
 	flag.BoolVar(&logOpts.Compress, "log-compress", false, "gzip rotated log files")
+	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Parse()
 
-	if tags != "" {
-		cfg.Tags = strings.Split(tags, ",")
+	if showVersion {
+		fmt.Println(common.Version)
+		return
 	}
+
+	cfg.Tags = parseTags(tags)
 
 	logger, closeLogs, err := logging.New(logOpts)
 	if err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "init logging: %v\n", err)
+		os.Exit(1)
 	}
 	// Flush before the file closes (defers run LIFO, so Sync must be
 	// registered after CloseLogs to run before it).
@@ -52,13 +66,29 @@ func main() {
 
 	client, err := agent.New(cfg, logger)
 	if err != nil {
-		logger.Fatal("create agent", zap.Error(err))
+		logger.Error("create agent", zap.Error(err))
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := client.Run(ctx); err != nil && ctx.Err() == nil {
-		logger.Fatal("run agent", zap.Error(err))
+		logger.Error("run agent", zap.Error(err))
+		os.Exit(1)
 	}
+}
+
+func parseTags(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

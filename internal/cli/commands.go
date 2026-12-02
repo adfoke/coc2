@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+
+	"coc2/internal/common"
 )
 
 // RegisterAll wires every operator command into the registry.
 func RegisterAll(r *Registry) {
 	addHealth(r)
+	addVersion(r)
 	addAgents(r)
 	addGroups(r)
 	addTasks(r)
@@ -17,6 +21,16 @@ func RegisterAll(r *Registry) {
 	addPlugins(r)
 	addAudit(r)
 	addWriteCommands(r)
+}
+
+func addVersion(r *Registry) {
+	r.Add(&Command{
+		Name:    "version",
+		Summary: "Print CLI version",
+		Run: func(g *Globals, cf *CmdFlags) error {
+			return Emit(g.Stdout, map[string]string{"version": common.Version}, g.Pretty)
+		},
+	})
 }
 
 func mustArgs(cf *CmdFlags, n int, usage string) error {
@@ -95,17 +109,30 @@ func addAgents(r *Registry) {
 			if err := mustArgs(cf, 1, "agents get <agent_id>"); err != nil {
 				return err
 			}
-			var agents []map[string]any
-			if err := g.Client.Get("/api/v1/agents", &agents); err != nil {
-				return err
-			}
 			id := cf.Args()[0]
-			for _, a := range agents {
-				if a["agent_id"] == id {
-					return Emit(g.Stdout, a, g.Pretty)
-				}
+			var out map[string]any
+			err := g.Client.Get("/api/v1/agents/"+url.PathEscape(id), &out)
+			if err == nil {
+				return Emit(g.Stdout, out, g.Pretty)
 			}
-			return fail("not_found", "agent "+id+" not found", ExitFailure)
+			var cliErr *Error
+			if errors.As(err, &cliErr) && cliErr.Code == "server" && strings.Contains(cliErr.Message, ": 404 ") {
+				if strings.Contains(cliErr.Message, "agent not found") {
+					return fail("not_found", "agent "+id+" not found", ExitFailure)
+				}
+				// Backward compatibility with servers that predate GET /api/v1/agents/:id.
+				var agents []map[string]any
+				if listErr := g.Client.Get("/api/v1/agents", &agents); listErr != nil {
+					return listErr
+				}
+				for _, a := range agents {
+					if a["agent_id"] == id {
+						return Emit(g.Stdout, a, g.Pretty)
+					}
+				}
+				return fail("not_found", "agent "+id+" not found", ExitFailure)
+			}
+			return err
 		},
 	})
 
