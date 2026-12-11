@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -57,12 +60,22 @@ func fromProtoTime(t *timestamppb.Timestamp) time.Time {
 	return t.AsTime()
 }
 
+// stringToReadOnlyBytes returns a zero-copy byte view of s for constructing a
+// short-lived proto.Message that is marshaled immediately and discarded. The
+// returned slice must never be mutated or retained past MarshalAppend.
+func stringToReadOnlyBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
 func taskToProto(t Task) *pb.Task {
 	return &pb.Task{
 		Id:          t.ID,
 		AgentId:     t.AgentID,
 		Type:        t.Type,
-		Command:     []byte(t.Command),
+		Command:     stringToReadOnlyBytes(t.Command),
 		TimeoutSecs: int32(t.TimeoutSecs),
 		Priority:    int32(t.Priority),
 		CreatedAt:   toProtoTime(t.CreatedAt),
@@ -231,7 +244,7 @@ func codecFor(msgType string) (toProto func(any) (proto.Message, error), fromPro
 				}
 				return &pb.TaskResult{
 					TaskId: m.TaskID, AgentId: m.AgentID, Status: m.Status,
-					ExitCode: int32(m.ExitCode), Stdout: []byte(m.Stdout), Stderr: []byte(m.Stderr),
+					ExitCode: int32(m.ExitCode), Stdout: stringToReadOnlyBytes(m.Stdout), Stderr: stringToReadOnlyBytes(m.Stderr),
 					DurationMs: m.DurationMS, CompletedAt: toProtoTime(m.CompletedAt),
 				}, nil
 			}, func(pm proto.Message) (any, error) {
@@ -396,8 +409,11 @@ func newProtoMessage(msgType string) (proto.Message, bool) {
 	}
 }
 
-// MarshalBinaryEnvelope encodes a domain payload into a protobuf WireEnvelope.
-func MarshalBinaryEnvelope(msgType string, payload any) ([]byte, error) {
+// AppendBinaryEnvelope appends the protobuf WireEnvelope encoding of
+// (msgType, payload) to dst and returns the extended slice. Writing the outer
+// WireEnvelope header directly with protowire and marshaling the inner message
+// in-place avoids allocating an intermediate marshaled body buffer.
+func AppendBinaryEnvelope(dst []byte, msgType string, payload any) ([]byte, error) {
 	to, _, ok := codecFor(msgType)
 	if !ok {
 		return nil, fmt.Errorf("wire: no proto codec for %q", msgType)
@@ -406,34 +422,176 @@ func MarshalBinaryEnvelope(msgType string, payload any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := proto.Marshal(pm)
-	if err != nil {
-		return nil, err
+	bodySize := proto.Size(pm)
+
+	// pb.WireEnvelope { string type = 1; bytes payload = 2; }
+	totalSize := 0
+	if len(msgType) > 0 {
+		totalSize += protowire.SizeTag(1) + protowire.SizeBytes(len(msgType))
 	}
-	return proto.Marshal(&pb.WireEnvelope{Type: msgType, Payload: body})
+	if bodySize > 0 {
+		totalSize += protowire.SizeTag(2) + protowire.SizeBytes(bodySize)
+	}
+
+	if cap(dst)-len(dst) < totalSize {
+		grown := make([]byte, len(dst), len(dst)+totalSize)
+		copy(grown, dst)
+		dst = grown
+	}
+
+	if len(msgType) > 0 {
+		dst = protowire.AppendTag(dst, 1, protowire.BytesType)
+		dst = protowire.AppendString(dst, msgType)
+	}
+	if bodySize > 0 {
+		dst = protowire.AppendTag(dst, 2, protowire.BytesType)
+		dst = protowire.AppendVarint(dst, uint64(bodySize))
+		payloadStart := len(dst)
+		dst, err = proto.MarshalOptions{}.MarshalAppend(dst, pm)
+		if err != nil {
+			return nil, err
+		}
+		if len(dst)-payloadStart != bodySize {
+			return nil, fmt.Errorf("wire: %s body size mismatch: marshaled %d, expected %d", msgType, len(dst)-payloadStart, bodySize)
+		}
+	}
+	return dst, nil
+}
+
+// MarshalBinaryEnvelope encodes a domain payload into a protobuf WireEnvelope.
+func MarshalBinaryEnvelope(msgType string, payload any) ([]byte, error) {
+	return AppendBinaryEnvelope(nil, msgType, payload)
+}
+
+// parseWireEnvelope decodes pb.WireEnvelope without copying its payload bytes,
+// returning payload as a sub-slice of raw.
+func parseWireEnvelope(raw []byte) (string, []byte, error) {
+	var msgType string
+	var payload []byte
+	b := raw
+	for len(b) > 0 {
+		num, wtyp, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return "", nil, protowire.ParseError(n)
+		}
+		b = b[n:]
+		switch {
+		case num == 1 && wtyp == protowire.BytesType:
+			v, n := protowire.ConsumeString(b)
+			if n < 0 {
+				return "", nil, protowire.ParseError(n)
+			}
+			if !utf8.ValidString(v) {
+				return "", nil, fmt.Errorf("wire: invalid UTF-8 in envelope type")
+			}
+			msgType = v
+			b = b[n:]
+		case num == 2 && wtyp == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return "", nil, protowire.ParseError(n)
+			}
+			payload = v
+			b = b[n:]
+		default:
+			n := protowire.ConsumeFieldValue(num, wtyp, b)
+			if n < 0 {
+				return "", nil, protowire.ParseError(n)
+			}
+			b = b[n:]
+		}
+	}
+	return msgType, payload, nil
+}
+
+// unmarshalChunkBorrowed decodes pb.FileTransferChunk with Data aliasing
+// payload (zero-copy). Callers must consume or copy Data before reusing raw.
+func unmarshalChunkBorrowed(payload []byte) (FileTransferChunk, error) {
+	var out FileTransferChunk
+	b := payload
+	for len(b) > 0 {
+		num, wtyp, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return FileTransferChunk{}, protowire.ParseError(n)
+		}
+		b = b[n:]
+		switch {
+		case num == 1 && wtyp == protowire.BytesType:
+			v, n := protowire.ConsumeString(b)
+			if n < 0 {
+				return FileTransferChunk{}, protowire.ParseError(n)
+			}
+			if !utf8.ValidString(v) {
+				return FileTransferChunk{}, fmt.Errorf("wire: invalid UTF-8 in transfer_id")
+			}
+			out.TransferID = v
+			b = b[n:]
+		case num == 2 && wtyp == protowire.VarintType:
+			v, n := protowire.ConsumeVarint(b)
+			if n < 0 {
+				return FileTransferChunk{}, protowire.ParseError(n)
+			}
+			out.Seq = int(int32(v))
+			b = b[n:]
+		case num == 3 && wtyp == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return FileTransferChunk{}, protowire.ParseError(n)
+			}
+			out.Data = v
+			b = b[n:]
+		default:
+			n := protowire.ConsumeFieldValue(num, wtyp, b)
+			if n < 0 {
+				return FileTransferChunk{}, protowire.ParseError(n)
+			}
+			b = b[n:]
+		}
+	}
+	return out, nil
 }
 
 // UnmarshalBinaryEnvelope decodes a protobuf WireEnvelope into the domain
-// payload for its type.
+// payload for its type. Returned payloads own their backing memory and are
+// safe to retain even if raw is later reused.
 func UnmarshalBinaryEnvelope(raw []byte) (string, any, error) {
-	var env pb.WireEnvelope
-	if err := proto.Unmarshal(raw, &env); err != nil {
+	return unmarshalBinaryEnvelope(raw, false)
+}
+
+// UnmarshalBinaryEnvelopeBorrowed behaves like UnmarshalBinaryEnvelope except
+// that FileTransferChunk.Data may alias raw to avoid a full-chunk copy on the
+// hot file-transfer path. Callers must consume or copy Data before mutating or
+// reusing raw.
+func UnmarshalBinaryEnvelopeBorrowed(raw []byte) (string, any, error) {
+	return unmarshalBinaryEnvelope(raw, true)
+}
+
+func unmarshalBinaryEnvelope(raw []byte, borrowChunk bool) (string, any, error) {
+	msgType, payload, err := parseWireEnvelope(raw)
+	if err != nil {
 		return "", nil, err
 	}
-	pm, ok := newProtoMessage(env.Type)
-	if !ok {
-		return env.Type, nil, fmt.Errorf("wire: unknown type %q", env.Type)
+	if borrowChunk && msgType == TypeFileTransferChunk {
+		chunk, err := unmarshalChunkBorrowed(payload)
+		if err != nil {
+			return msgType, nil, err
+		}
+		return msgType, chunk, nil
 	}
-	if err := proto.Unmarshal(env.Payload, pm); err != nil {
-		return env.Type, nil, err
-	}
-	_, from, ok := codecFor(env.Type)
+	pm, ok := newProtoMessage(msgType)
 	if !ok {
-		return env.Type, nil, fmt.Errorf("wire: no proto decoder for %q", env.Type)
+		return msgType, nil, fmt.Errorf("wire: unknown type %q", msgType)
+	}
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, pm); err != nil {
+		return msgType, nil, err
+	}
+	_, from, ok := codecFor(msgType)
+	if !ok {
+		return msgType, nil, fmt.Errorf("wire: no proto decoder for %q", msgType)
 	}
 	decoded, err := from(pm)
 	if err != nil {
-		return env.Type, nil, err
+		return msgType, nil, err
 	}
-	return env.Type, decoded, nil
+	return msgType, decoded, nil
 }

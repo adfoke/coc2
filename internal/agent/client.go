@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,11 +16,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
@@ -35,9 +38,23 @@ const (
 	maxTaskOutputBytes = common.MaxTaskOutputBytes
 	maxConcurrentTasks = common.MaxConcurrentTasks
 
-	maxCachedResults     = 256
-	maxCachedResultBytes = 16 << 20
-	cachedResultTTL      = 10 * time.Minute
+	maxCachedResults      = 64
+	maxCachedResultBytes  = 4 << 20
+	maxPendingResultBytes = 4 << 20
+	cachedResultTTL       = 5 * time.Minute
+
+	// maxRetainedIOBufBytes caps how large a reusable WebSocket read/write
+	// scratch buffer stays across idle periods. Larger buffers are reused while
+	// transfers are active and released once idle.
+	maxRetainedIOBufBytes = 64 << 10
+
+	// freeOSMemoryThreshold and freeOSMemoryCooldown bound proactive
+	// debug.FreeOSMemory calls after large tasks, transfers, or bulk cache
+	// evictions so RSS drops back quickly without thrashing GC.
+	freeOSMemoryThreshold = 512 << 10
+	freeOSMemoryCooldown  = 15 * time.Second
+
+	truncationMarker = "\n[output truncated]"
 
 	// taskWaitDelay bounds how long cmd.Wait waits for stdout/stderr pipes to
 	// reach EOF after the task process exits or its process group is killed.
@@ -77,6 +94,7 @@ type Client struct {
 	startedAt time.Time
 	dialer    *websocket.Dialer
 	writeMu   sync.Mutex
+	writeBuf  []byte
 	connMu    sync.RWMutex
 	// activeConn is the live authenticated WebSocket session (nil while
 	// disconnected). Task goroutines deliver their results through it rather
@@ -99,14 +117,18 @@ type Client struct {
 	// pendingResults holds completed task results that could not yet be sent
 	// (e.g. a task finished while the link was reconnecting) and are flushed
 	// right after hello_ack on the next session.
-	pendingMu      sync.Mutex
-	pendingResults map[string]protocol.TaskResult
-	uploadMu       sync.Mutex
-	uploads        map[string]*uploadState
-	downloadMu     sync.Mutex
+	pendingMu       sync.Mutex
+	pendingResults  map[string]protocol.TaskResult
+	uploadMu        sync.Mutex
+	uploads         map[string]*uploadState
+	activeUploads   atomic.Int32
+	downloadMu      sync.Mutex
+	activeDownloads atomic.Int32
 	// downloads holds the cancel func of every in-flight sendFile pump so a
 	// server-initiated file_transfer_cancel can stop an agent->server push.
 	downloads map[string]context.CancelFunc
+
+	lastFreeOSUnixNano atomic.Int64
 }
 
 type cachedTaskResult struct {
@@ -126,7 +148,7 @@ type uploadState struct {
 }
 
 type cappedBuffer struct {
-	buf       strings.Builder
+	buf       []byte
 	limit     int
 	truncated bool
 }
@@ -173,6 +195,9 @@ func New(cfg Config, logger *zap.Logger) (*Client, error) {
 			Proxy:            http.ProxyFromEnvironment,
 			HandshakeTimeout: 10 * time.Second,
 			TLSClientConfig:  tlsCfg,
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			WriteBufferPool:  &sync.Pool{},
 		},
 		running:        make(map[string]context.CancelFunc),
 		results:        make(map[string]cachedTaskResult),
@@ -285,106 +310,136 @@ func (c *Client) runOnce(ctx context.Context) error {
 	go c.heartbeatLoop(sessionCtx, conn, heartbeatDone)
 	defer close(heartbeatDone)
 
+	var readBuf bytes.Buffer
 	for {
-		opcode, raw, err := conn.ReadMessage()
+		opcode, raw, err := readFrame(conn, &readBuf)
 		if err != nil {
 			return err
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
-		in, err := protocol.DecodeFrame(opcode, raw)
+		in, err := protocol.DecodeFrameBorrowed(opcode, raw)
 		if err != nil {
 			c.logger.Warn("bad frame", zap.Int("opcode", opcode), zap.Error(err))
+			if readBuf.Cap() > maxRetainedIOBufBytes && c.activeUploads.Load() == 0 {
+				readBuf = bytes.Buffer{}
+			}
 			continue
 		}
 
-		switch in.MsgType {
-		case protocol.TypeHelloAck:
-			ack, err := protocol.PayloadOf[protocol.HelloAck](in)
-			if err != nil {
-				return err
-			}
-			// The server switches its own outbound at hello regardless of
-			// what the agent advertised; mirror that decision from the
-			// frame we just received so a mismatch is self-healing.
-			c.binaryOut.Store(in.Opcode == protocol.FrameBinary)
-			c.sessionEstablished.Store(true)
-			c.setActiveConn(conn)
-			c.flushPendingResults(conn)
-			c.logger.Info("connected",
-				zap.String("agent_id", ack.AgentID),
-				zap.Int("pending", len(ack.PendingTasks)),
-				zap.String("wire", wireName(in.Opcode)))
-		case protocol.TypeTaskDispatch:
-			task, err := protocol.PayloadOf[protocol.Task](in)
-			if err != nil {
-				return err
-			}
-			if err := c.ackTask(conn, task.ID); err != nil {
-				return err
-			}
-			if result, ok := c.cachedResult(task.ID); ok {
-				if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
-					return err
-				}
-				continue
-			}
-			if c.taskRunning(task.ID) {
-				continue
-			}
-			if !c.startTask(ctx, conn, task) {
-				// Refusing silently would leave the server waiting for a
-				// result that never comes; report why instead.
-				result := protocol.TaskResult{
-					TaskID:      task.ID,
-					AgentID:     c.agentID,
-					Status:      "failed",
-					ExitCode:    -1,
-					Stderr:      errTooManyTasks.Error(),
-					CompletedAt: time.Now().UTC(),
-				}
-				c.cacheResult(result)
-				if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
-					return err
-				}
-			}
-		case protocol.TypeTaskCancel:
-			cancelMsg, err := protocol.PayloadOf[protocol.TaskCancel](in)
-			if err != nil {
-				return err
-			}
-			c.cancelTask(cancelMsg.TaskID)
-		case protocol.TypeFileTransferStart:
-			start, err := protocol.PayloadOf[protocol.FileTransferStart](in)
-			if err != nil {
-				return err
-			}
-			c.handleTransferStart(sessionCtx, conn, start)
-		case protocol.TypeFileTransferChunk:
-			chunk, err := protocol.PayloadOf[protocol.FileTransferChunk](in)
-			if err != nil {
-				return err
-			}
-			c.handleTransferChunk(conn, chunk)
-		case protocol.TypeFileTransferCancel:
-			cancelMsg, err := protocol.PayloadOf[protocol.FileTransferCancel](in)
-			if err != nil {
-				return err
-			}
-			c.handleTransferCancel(conn, cancelMsg)
-		case protocol.TypeFileTransferDone:
-			done, err := protocol.PayloadOf[protocol.FileTransferDone](in)
-			if err != nil {
-				return err
-			}
-			c.handleTransferDone(conn, done)
-		case protocol.TypeError:
-			msg, err := protocol.PayloadOf[protocol.ErrorMessage](in)
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%s: %s", msg.Code, msg.Message)
+		err = c.dispatchFrame(ctx, sessionCtx, conn, in)
+		if readBuf.Cap() > maxRetainedIOBufBytes && c.activeUploads.Load() == 0 {
+			readBuf = bytes.Buffer{}
+		}
+		if err != nil {
+			return err
 		}
 	}
+}
+
+// readFrame reads one complete WebSocket message into buf, reusing its backing
+// array across frames to avoid io.ReadAll's repeated slice-doubling churn on
+// large file chunks.
+func readFrame(conn *websocket.Conn, buf *bytes.Buffer) (int, []byte, error) {
+	opcode, r, err := conn.NextReader()
+	if err != nil {
+		return 0, nil, err
+	}
+	buf.Reset()
+	if _, err := buf.ReadFrom(r); err != nil {
+		return 0, nil, err
+	}
+	return opcode, buf.Bytes(), nil
+}
+
+func (c *Client) dispatchFrame(ctx, sessionCtx context.Context, conn *websocket.Conn, in protocol.Inbound) error {
+	switch in.MsgType {
+	case protocol.TypeHelloAck:
+		ack, err := protocol.PayloadOf[protocol.HelloAck](in)
+		if err != nil {
+			return err
+		}
+		// The server switches its own outbound at hello regardless of
+		// what the agent advertised; mirror that decision from the
+		// frame we just received so a mismatch is self-healing.
+		c.binaryOut.Store(in.Opcode == protocol.FrameBinary)
+		c.sessionEstablished.Store(true)
+		c.setActiveConn(conn)
+		c.flushPendingResults(conn)
+		c.logger.Info("connected",
+			zap.String("agent_id", ack.AgentID),
+			zap.Int("pending", len(ack.PendingTasks)),
+			zap.String("wire", wireName(in.Opcode)))
+	case protocol.TypeTaskDispatch:
+		task, err := protocol.PayloadOf[protocol.Task](in)
+		if err != nil {
+			return err
+		}
+		if err := c.ackTask(conn, task.ID); err != nil {
+			return err
+		}
+		if result, ok := c.cachedResult(task.ID); ok {
+			if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
+				return err
+			}
+			return nil
+		}
+		if c.taskRunning(task.ID) {
+			return nil
+		}
+		if !c.startTask(ctx, conn, task) {
+			// Refusing silently would leave the server waiting for a
+			// result that never comes; report why instead.
+			result := protocol.TaskResult{
+				TaskID:      task.ID,
+				AgentID:     c.agentID,
+				Status:      "failed",
+				ExitCode:    -1,
+				Stderr:      errTooManyTasks.Error(),
+				CompletedAt: time.Now().UTC(),
+			}
+			c.cacheResult(result)
+			if err := c.send(conn, protocol.TypeTaskResult, result); err != nil {
+				return err
+			}
+		}
+	case protocol.TypeTaskCancel:
+		cancelMsg, err := protocol.PayloadOf[protocol.TaskCancel](in)
+		if err != nil {
+			return err
+		}
+		c.cancelTask(cancelMsg.TaskID)
+	case protocol.TypeFileTransferStart:
+		start, err := protocol.PayloadOf[protocol.FileTransferStart](in)
+		if err != nil {
+			return err
+		}
+		c.handleTransferStart(sessionCtx, conn, start)
+	case protocol.TypeFileTransferChunk:
+		chunk, err := protocol.PayloadOf[protocol.FileTransferChunk](in)
+		if err != nil {
+			return err
+		}
+		c.handleTransferChunk(conn, chunk)
+	case protocol.TypeFileTransferCancel:
+		cancelMsg, err := protocol.PayloadOf[protocol.FileTransferCancel](in)
+		if err != nil {
+			return err
+		}
+		c.handleTransferCancel(conn, cancelMsg)
+	case protocol.TypeFileTransferDone:
+		done, err := protocol.PayloadOf[protocol.FileTransferDone](in)
+		if err != nil {
+			return err
+		}
+		c.handleTransferDone(conn, done)
+	case protocol.TypeError:
+		msg, err := protocol.PayloadOf[protocol.ErrorMessage](in)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: %s", msg.Code, msg.Message)
+	}
+	return nil
 }
 
 func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn, done <-chan struct{}) {
@@ -398,6 +453,9 @@ func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn, done <
 		case <-done:
 			return
 		case <-ticker.C:
+			if reclaimed := c.pruneCachedResults(); reclaimed >= freeOSMemoryThreshold {
+				c.maybeReleaseOSMemory()
+			}
 			_ = c.send(conn, protocol.TypeHeartbeat, protocol.Heartbeat{
 				AgentID:   c.agentID,
 				Timestamp: time.Now().UTC(),
@@ -468,10 +526,17 @@ func (c *Client) startTask(ctx context.Context, conn *websocket.Conn, task proto
 	c.taskWG.Add(1)
 	go func() {
 		defer c.taskWG.Done()
+		var largeOutput bool
+		defer func() {
+			if largeOutput && ctx.Err() == nil {
+				c.maybeReleaseOSMemory()
+			}
+		}()
 		defer cancel()
 		defer c.unregisterTask(task.ID)
 
 		result := c.runCommand(runCtx, task)
+		largeOutput = len(result.Stdout)+len(result.Stderr) >= freeOSMemoryThreshold
 		c.cacheResult(result)
 		c.deliverTaskResult(conn, result)
 	}()
@@ -508,20 +573,29 @@ func (c *Client) deliverTaskResult(dispatchConn *websocket.Conn, result protocol
 	if c.pendingResults == nil {
 		c.pendingResults = make(map[string]protocol.TaskResult)
 	}
-	if len(c.pendingResults) >= maxCachedResults {
+	c.pendingResults[result.TaskID] = result
+	totalBytes := 0
+	for _, r := range c.pendingResults {
+		totalBytes += resultByteSize(r)
+	}
+	for len(c.pendingResults) > maxCachedResults || (len(c.pendingResults) > 1 && totalBytes > maxPendingResultBytes) {
 		var oldestID string
 		var oldestAt time.Time
 		for id, r := range c.pendingResults {
+			if id == result.TaskID && len(c.pendingResults) > 1 {
+				continue
+			}
 			if oldestID == "" || r.CompletedAt.Before(oldestAt) {
 				oldestID = id
 				oldestAt = r.CompletedAt
 			}
 		}
-		if oldestID != "" {
-			delete(c.pendingResults, oldestID)
+		if oldestID == "" {
+			break
 		}
+		totalBytes -= resultByteSize(c.pendingResults[oldestID])
+		delete(c.pendingResults, oldestID)
 	}
-	c.pendingResults[result.TaskID] = result
 	c.pendingMu.Unlock()
 
 	target := c.currentConn()
@@ -540,6 +614,9 @@ func (c *Client) deliverTaskResult(dispatchConn *websocket.Conn, result protocol
 
 	c.pendingMu.Lock()
 	delete(c.pendingResults, result.TaskID)
+	if len(c.pendingResults) == 0 {
+		c.pendingResults = nil
+	}
 	c.pendingMu.Unlock()
 }
 
@@ -564,6 +641,9 @@ func (c *Client) flushPendingResults(conn *websocket.Conn) {
 		}
 		c.pendingMu.Lock()
 		delete(c.pendingResults, result.TaskID)
+		if len(c.pendingResults) == 0 {
+			c.pendingResults = nil
+		}
 		c.pendingMu.Unlock()
 	}
 }
@@ -628,8 +708,8 @@ func (c *Client) runCommand(ctx context.Context, task protocol.Task) protocol.Ta
 	case runErr = <-waitCh:
 	}
 
-	result.Stdout = stdoutBuffer.String()
-	result.Stderr = stderrBuffer.String()
+	result.Stdout = stdoutBuffer.takeString()
+	result.Stderr = stderrBuffer.takeString()
 	result.CompletedAt = time.Now().UTC()
 	result.DurationMS = time.Since(start).Milliseconds()
 
@@ -753,6 +833,7 @@ func (c *Client) handleTransferStart(ctx context.Context, conn *websocket.Conn, 
 		dctx, cancel := context.WithCancel(ctx)
 		c.downloadMu.Lock()
 		c.downloads[start.TransferID] = cancel
+		c.activeDownloads.Store(int32(len(c.downloads)))
 		c.downloadMu.Unlock()
 		go c.sendFile(dctx, conn, start)
 	}
@@ -773,6 +854,7 @@ func (c *Client) handleTransferCancel(conn *websocket.Conn, msg protocol.FileTra
 	up := c.uploads[msg.TransferID]
 	if up != nil {
 		delete(c.uploads, msg.TransferID)
+		c.activeUploads.Store(int32(len(c.uploads)))
 	}
 	c.uploadMu.Unlock()
 
@@ -898,6 +980,7 @@ func (c *Client) beginUpload(conn *websocket.Conn, start protocol.FileTransferSt
 		assembler:      assembler,
 		expectedChunks: common.ChunkCount(start.Size, chunkSize),
 	}
+	c.activeUploads.Store(int32(len(c.uploads)))
 	c.uploadMu.Unlock()
 
 	if err := c.send(conn, protocol.TypeFileTransferResume, protocol.FileTransferResume{
@@ -915,12 +998,15 @@ func (c *Client) beginUpload(conn *websocket.Conn, start protocol.FileTransferSt
 func (c *Client) cleanupSessionUploads() {
 	c.uploadMu.Lock()
 	defer c.uploadMu.Unlock()
-	for id, state := range c.uploads {
+	for _, state := range c.uploads {
 		if state.file != nil {
 			_ = state.file.Close()
 		}
-		delete(c.uploads, id)
 	}
+	if len(c.uploads) > 0 {
+		c.uploads = make(map[string]*uploadState)
+	}
+	c.activeUploads.Store(0)
 }
 
 // abortUploadsForPath closes and drops any in-flight upload state targeting the
@@ -936,6 +1022,7 @@ func (c *Client) abortUploadsForPath(remotePath string) {
 			delete(c.uploads, id)
 		}
 	}
+	c.activeUploads.Store(int32(len(c.uploads)))
 }
 
 func (c *Client) handleTransferChunk(conn *websocket.Conn, chunk protocol.FileTransferChunk) {
@@ -965,6 +1052,7 @@ func (c *Client) handleTransferDone(conn *websocket.Conn, done protocol.FileTran
 	c.uploadMu.Lock()
 	state := c.uploads[done.TransferID]
 	delete(c.uploads, done.TransferID)
+	c.activeUploads.Store(int32(len(c.uploads)))
 	c.uploadMu.Unlock()
 	if state == nil {
 		return
@@ -972,15 +1060,24 @@ func (c *Client) handleTransferDone(conn *websocket.Conn, done protocol.FileTran
 
 	_ = state.file.Close()
 	c.sendTransferDone(conn, c.finalizeUpload(state, done))
+	if state.received >= 1<<20 {
+		c.maybeReleaseOSMemory()
+	}
 }
 
 func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start protocol.FileTransferStart) {
+	var movedBytes int64
 	defer func() {
 		c.downloadMu.Lock()
 		if c.downloads[start.TransferID] != nil {
 			delete(c.downloads, start.TransferID)
 		}
+		c.activeDownloads.Store(int32(len(c.downloads)))
 		c.downloadMu.Unlock()
+		c.releaseIdleWriteBuf()
+		if movedBytes >= 1<<20 {
+			c.maybeReleaseOSMemory()
+		}
 	}()
 
 	file, err := os.Open(start.RemotePath)
@@ -1108,6 +1205,7 @@ func (c *Client) sendFile(ctx context.Context, conn *websocket.Conn, start proto
 				return
 			}
 			transferred += int64(n)
+			movedBytes += int64(n)
 			seq++
 		}
 		if readErr != nil {
@@ -1147,6 +1245,7 @@ func (c *Client) failUpload(conn *websocket.Conn, transferID string, state *uplo
 	c.uploadMu.Lock()
 	if current := c.uploads[transferID]; current == state {
 		delete(c.uploads, transferID)
+		c.activeUploads.Store(int32(len(c.uploads)))
 	}
 	c.uploadMu.Unlock()
 	if state.file != nil {
@@ -1165,26 +1264,72 @@ func (c *Client) failUpload(conn *websocket.Conn, transferID string, state *uplo
 }
 
 func (c *Client) send(conn *websocket.Conn, msgType string, payload any) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	opcode := websocket.TextMessage
 	var msg []byte
 	var err error
 	if c.binaryOut.Load() {
 		opcode = websocket.BinaryMessage
-		msg, err = protocol.MarshalBinaryEnvelope(msgType, payload)
+		var encoded []byte
+		encoded, err = protocol.AppendBinaryEnvelope(c.writeBuf[:0], msgType, payload)
+		if err == nil {
+			c.writeBuf = encoded
+			msg = encoded
+		}
 	} else {
 		msg, err = protocol.MarshalMessage(msgType, payload)
 	}
 	if err != nil {
+		c.trimWriteBufLocked()
 		return err
 	}
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	// Without a write deadline a peer that stops reading blocks this call
 	// forever while holding writeMu — which stalls heartbeats and every task
 	// result queued behind them, turning a slow reader into a silent hang.
 	_ = conn.SetWriteDeadline(time.Now().Add(agentWriteTimeout))
-	return conn.WriteMessage(opcode, msg)
+	err = conn.WriteMessage(opcode, msg)
+	c.trimWriteBufLocked()
+	return err
+}
+
+func (c *Client) trimWriteBufLocked() {
+	if cap(c.writeBuf) > maxRetainedIOBufBytes && c.activeDownloads.Load() == 0 {
+		c.writeBuf = nil
+	}
+}
+
+func (c *Client) releaseIdleWriteBuf() {
+	c.writeMu.Lock()
+	c.trimWriteBufLocked()
+	c.writeMu.Unlock()
+}
+
+// maybeReleaseOSMemory nudges the Go runtime to return freed heap spans to the
+// OS once a burst finishes or large cached entries expire, provided no tasks or
+// transfers are currently active and the cooldown has elapsed.
+func (c *Client) maybeReleaseOSMemory() {
+	if c.activeUploads.Load() > 0 || c.activeDownloads.Load() > 0 {
+		return
+	}
+	c.taskMu.Lock()
+	busy := len(c.running) > 0
+	c.taskMu.Unlock()
+	if busy {
+		return
+	}
+
+	now := time.Now().UnixNano()
+	prev := c.lastFreeOSUnixNano.Load()
+	if prev != 0 && now-prev < int64(freeOSMemoryCooldown) {
+		return
+	}
+	if !c.lastFreeOSUnixNano.CompareAndSwap(prev, now) {
+		return
+	}
+	debug.FreeOSMemory()
 }
 
 func wireName(opcode int) string {
@@ -1282,12 +1427,25 @@ func (c *Client) finalizeUpload(state *uploadState, done protocol.FileTransferDo
 	return status
 }
 
-func (c *Client) pruneResultsLocked(now time.Time) {
+func (c *Client) pruneCachedResults() int {
+	c.resultMu.Lock()
+	reclaimed := c.pruneResultsLocked(time.Now())
+	c.resultMu.Unlock()
+	return reclaimed
+}
+
+func (c *Client) pruneResultsLocked(now time.Time) int {
+	reclaimed := 0
 	for taskID, cached := range c.results {
 		if now.Sub(cached.cachedAt) > cachedResultTTL {
+			reclaimed += resultByteSize(cached.result)
 			delete(c.results, taskID)
 		}
 	}
+	if len(c.results) == 0 && reclaimed > 0 {
+		c.results = make(map[string]cachedTaskResult)
+	}
+	return reclaimed
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
@@ -1296,28 +1454,65 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	remaining := b.limit - b.buf.Len()
-	if remaining > 0 {
-		if len(p) > remaining {
-			_, _ = b.buf.Write(p[:remaining])
-			b.truncated = true
-			return len(p), nil
-		}
-		_, _ = b.buf.Write(p)
+	remaining := b.limit - len(b.buf)
+	if remaining <= 0 {
+		b.truncated = true
 		return len(p), nil
 	}
 
-	b.truncated = true
+	toCopy := p
+	if len(toCopy) > remaining {
+		toCopy = toCopy[:remaining]
+		b.truncated = true
+	}
+
+	needed := len(b.buf) + len(toCopy)
+	if needed > cap(b.buf) {
+		maxCap := b.limit + len(truncationMarker)
+		newCap := cap(b.buf) * 2
+		if newCap < 256 {
+			newCap = 256
+		}
+		if newCap < needed {
+			newCap = needed
+		}
+		if newCap > maxCap {
+			newCap = maxCap
+		}
+		grown := make([]byte, len(b.buf), newCap)
+		copy(grown, b.buf)
+		b.buf = grown
+	}
+	b.buf = append(b.buf, toCopy...)
 	return len(p), nil
 }
 
 func (b *cappedBuffer) String() string {
-	out := b.buf.String()
+	out := string(b.buf)
 	if !b.truncated {
 		return out
 	}
 	if out == "" {
 		return "[output truncated]"
 	}
-	return out + "\n[output truncated]"
+	return out + truncationMarker
+}
+
+// takeString consumes the captured bytes and returns the final string without
+// allocating a second full copy (even when truncated, because Write caps
+// growth at limit+len(truncationMarker)). Callers must not touch b afterwards.
+func (b *cappedBuffer) takeString() string {
+	buf := b.buf
+	b.buf = nil
+	if !b.truncated {
+		if len(buf) == 0 {
+			return ""
+		}
+		return unsafe.String(unsafe.SliceData(buf), len(buf))
+	}
+	if len(buf) == 0 {
+		return "[output truncated]"
+	}
+	buf = append(buf, truncationMarker...)
+	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }

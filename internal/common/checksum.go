@@ -5,7 +5,15 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"sync"
 )
+
+var sha256CopyPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
 
 func FileSHA256(path string) (string, error) {
 	file, err := os.Open(path)
@@ -22,7 +30,10 @@ func FileSHA256(path string) (string, error) {
 // Seek back to avoid reopening the path (TOCTOU).
 func ReaderSHA256(r io.Reader) (string, error) {
 	sum := sha256.New()
-	if _, err := io.Copy(sum, r); err != nil {
+	bufPtr := sha256CopyPool.Get().(*[]byte)
+	_, err := io.CopyBuffer(sum, r, *bufPtr)
+	sha256CopyPool.Put(bufPtr)
+	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil

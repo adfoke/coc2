@@ -167,6 +167,7 @@ Go 缓存默认落在仓库本地 `.gocache_local/`、`.gomodcache_local/`，可
 | `-agent-id` | 主机名（取不到则随机） | 建议显式指定，稳定身份 |
 | `-tags` | 空 | 逗号分隔，供 `--tag` 选择器命中 |
 | `-heartbeat` / `-max-backoff` | `30s/30s` | 心跳间隔 / 重连退避上限 |
+| `-mem-limit-mb` | `24` | Go 运行时软内存上限（MiB，`0` 关闭；未显式传入时遵循 `GOMEMLIMIT` 环境变量；未设置 `GOGC` / `GOMAXPROCS` 时默认 `GOGC=50`、`GOMAXPROCS≤2`） |
 | `-server-name` / `-ca-cert` / `-client-cert` / `-client-key` | 空 | TLS / mTLS 客户端参数 |
 
 ## CLI（人类与 AI 共用）

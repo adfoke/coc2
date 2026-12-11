@@ -21,6 +21,7 @@ func main() {
 	cfg := agent.Config{}
 	var tags string
 	var logOpts logging.Options
+	var memLimitMB int
 	var showVersion bool
 
 	defaultToken := os.Getenv("COC2_TOKEN")
@@ -44,12 +45,25 @@ func main() {
 	flag.IntVar(&logOpts.MaxBackups, "log-max-backups", logging.DefaultMaxBackups, "rotated log files to keep")
 	flag.IntVar(&logOpts.MaxAgeDays, "log-max-age-days", logging.DefaultMaxAgeDays, "days to keep rotated log files")
 	flag.BoolVar(&logOpts.Compress, "log-compress", false, "gzip rotated log files")
+	flag.IntVar(&memLimitMB, "mem-limit-mb", agent.DefaultMemoryLimitMB, "soft Go runtime memory limit in MiB (0 disables; overridden by GOMEMLIMIT unless explicitly set)")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Parse()
 
 	if showVersion {
 		fmt.Println(common.Version)
 		return
+	}
+
+	memLimitExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "mem-limit-mb" {
+			memLimitExplicit = true
+		}
+	})
+	rtTuning, err := agent.ConfigureRuntimeMemory(memLimitMB, memLimitExplicit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init runtime memory: %v\n", err)
+		os.Exit(1)
 	}
 
 	cfg.Tags = parseTags(tags)
@@ -63,6 +77,13 @@ func main() {
 	// registered after CloseLogs to run before it).
 	defer closeLogs()
 	defer logger.Sync()
+
+	logger.Debug("runtime memory configured",
+		zap.Int("gomaxprocs", rtTuning.MaxProcs),
+		zap.Bool("gc_percent_set", rtTuning.GCPercentChanged),
+		zap.Int("gc_percent", rtTuning.GCPercent),
+		zap.Bool("mem_limit_set", rtTuning.MemoryLimitChanged),
+		zap.Int64("mem_limit_bytes", rtTuning.MemoryLimitBytes))
 
 	client, err := agent.New(cfg, logger)
 	if err != nil {

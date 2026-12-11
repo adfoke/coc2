@@ -30,6 +30,18 @@ type Inbound struct {
 // self-describing by its opcode, which makes the negotiated upgrade of a
 // live connection race-free.
 func DecodeFrame(opcode int, raw []byte) (Inbound, error) {
+	return decodeFrame(opcode, raw, false)
+}
+
+// DecodeFrameBorrowed is like DecodeFrame, except that for binary
+// FileTransferChunk frames the decoded Data slice may borrow directly from raw
+// to eliminate per-chunk copies. Callers must process or copy the chunk before
+// mutating or reusing raw.
+func DecodeFrameBorrowed(opcode int, raw []byte) (Inbound, error) {
+	return decodeFrame(opcode, raw, true)
+}
+
+func decodeFrame(opcode int, raw []byte, borrowChunk bool) (Inbound, error) {
 	switch opcode {
 	case FrameText:
 		var env Envelope
@@ -38,7 +50,16 @@ func DecodeFrame(opcode int, raw []byte) (Inbound, error) {
 		}
 		return Inbound{Opcode: opcode, MsgType: env.Type, Payload: env.Payload}, nil
 	case FrameBinary:
-		msgType, decoded, err := UnmarshalBinaryEnvelope(raw)
+		var (
+			msgType string
+			decoded any
+			err     error
+		)
+		if borrowChunk {
+			msgType, decoded, err = UnmarshalBinaryEnvelopeBorrowed(raw)
+		} else {
+			msgType, decoded, err = UnmarshalBinaryEnvelope(raw)
+		}
 		if err != nil {
 			return Inbound{}, err
 		}

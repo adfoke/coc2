@@ -35,7 +35,6 @@ func NewChunkAssembler(maxPending int) *ChunkAssembler {
 		maxPending = DefaultMaxPendingChunks
 	}
 	return &ChunkAssembler{
-		pending:    make(map[int][]byte),
 		maxPending: maxPending,
 	}
 }
@@ -66,6 +65,9 @@ func (a *ChunkAssembler) Write(w io.Writer, seq int, data []byte) error {
 	if len(a.pending) >= a.maxPending {
 		return fmt.Errorf("%w: seq %d buffered while expecting %d", ErrChunkOutOfOrder, seq, a.nextSeq)
 	}
+	if a.pending == nil {
+		a.pending = make(map[int][]byte)
+	}
 	a.pending[seq] = append([]byte(nil), data...)
 	return nil
 }
@@ -74,6 +76,9 @@ func (a *ChunkAssembler) flush(w io.Writer) error {
 	for {
 		data, ok := a.pending[a.nextSeq]
 		if !ok {
+			if len(a.pending) == 0 {
+				a.pending = nil
+			}
 			return nil
 		}
 		if _, err := w.Write(data); err != nil {
