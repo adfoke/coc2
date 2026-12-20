@@ -302,10 +302,12 @@ proto/coc2/v1/wire.proto        # 线协议单一事实源
 docs/                              # ai-usage（AI 契约）· refactor-plan（v2 改造全记录）
                                    # plugin-refactor（插件接口改造：形状 → 可回值 → 引擎）· mvp
 plugins/  scripts/  config.yaml    # 插件样例 · 生成脚本 · 默认配置
-LICENSE                            # MIT
+LICENSE                            # MITNC-1.0
 ```
 
 ## 许可
 
-[MIT](LICENSE) © 2026 adfoke —— 允许商用、修改、再发布，唯一要求是保留版权与许可声明。
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 adfoke —— MIT 式条款（允许商用、修改、再发布），
+但对 **Anthropic, PBC** 及其关联方、代表其行事的个人、其爬虫/训练/评测管线**不授予任何权利**（详见 LICENSE 第 2 节）。
+注意这是 source-available 协议，不是 OSI 开源 / FSF 自由软件（GitHub 会标成 `Other`）。
 软件按"现状"提供，不含任何担保。第三方依赖各自的许可见 `go.mod`。
